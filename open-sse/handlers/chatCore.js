@@ -164,7 +164,7 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
 
   const clientRequestedStreaming = body.stream === true || sourceFormat === FORMATS.ANTIGRAVITY || sourceFormat === FORMATS.GEMINI || sourceFormat === FORMATS.GEMINI_CLI;
   const providerRequiresStreaming = PROVIDERS[provider]?.forceStream === true;
-  let stream = providerRequiresStreaming ? true : (body.stream !== false);
+  let stream = providerRequiresStreaming || (vision ? clientRequestedStreaming : body.stream !== false);
 
   if (vision && visionImageCount(body, vision.url) !== 1) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision image missing");
 
@@ -564,9 +564,9 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
     if (result) { streamController.handleComplete(); return result; }
   }
 
-  // True non-streaming response
-  if (!stream) {
-    const result = await handleNonStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });
+  // A provider flagged for streaming can still return JSON for a non-streaming image request.
+  if (!stream || (vision && !clientRequestedStreaming)) {
+    const result = await handleNonStreamingResponse({ ...sharedCtx, stream: false, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });
     streamController.handleComplete();
     return result;
   }

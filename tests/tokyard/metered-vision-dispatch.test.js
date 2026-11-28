@@ -35,18 +35,39 @@ test("routes admitted image through provider translator without retaining bodies
   expect(saveRequestDetail).not.toHaveBeenCalled();
 });
 
-test("usage-only preserves the low-detail OpenAI wire image, cap and single-attempt transport", async () => {
+test.each([false, undefined])("usage-only OpenAI vision returns JSON and records usage with stream=%s", async (stream) => {
   for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) vi.stubEnv(name, "");
-  const model = "gpt-4.1", provider = "openai";
-  const input = { ...body(), model: `${provider}/${model}`, max_tokens: 20 };
-  proxyAwareFetch.mockResolvedValue(Response.json({ choices: [{ message: { role: "assistant", content: "ok" } }], usage: { prompt_tokens: 110, completion_tokens: 2 } }));
-  const result = await run({ body: input, modelInfo: { model, provider }, vision: { ...vision, provider, model }, outputTokenCap: 20, onDispatch: vi.fn() });
+  const model = "gpt-4o", provider = "openai";
+  const input = { ...body(), model: `${provider}/${model}`, max_tokens: 20, stream };
+  const usage = { prompt_tokens: 110, completion_tokens: 2, total_tokens: 112 };
+  const onDispatch = vi.fn(), onUsage = vi.fn();
+  proxyAwareFetch.mockResolvedValue(Response.json({
+    choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+    usage,
+  }));
+  const result = await run({
+    body: input,
+    modelInfo: { model, provider },
+    vision: { ...vision, provider, model },
+    clientRawRequest: { headers: { accept: "*/*" } },
+    outputTokenCap: 20,
+    onDispatch,
+    onUsage,
+  });
   expect(result.success).toBe(true);
   expect(proxyAwareFetch).toHaveBeenCalledOnce();
   const [endpoint, options] = proxyAwareFetch.mock.calls[0];
   expect(endpoint).toBe("https://api.openai.com/v1/chat/completions");
   expect(options.singleAttempt).toBe(true);
-  expect(JSON.parse(options.body).messages[0].content[1].image_url).toEqual({ url, detail: "low" });
+  const outgoing = JSON.parse(options.body);
+  expect(outgoing.stream).toBe(stream);
+  expect(outgoing.max_completion_tokens).toBe(20);
+  expect(outgoing.messages[0].content[1].image_url).toEqual({ url, detail: "low" });
+  expect(result.response.headers.get("content-type")).toContain("application/json");
+  expect((await result.response.json()).choices[0].message.content).toBe("ok");
+  expect(onDispatch).toHaveBeenCalledOnce();
+  expect(onUsage).toHaveBeenCalledExactlyOnceWith(usage);
+  expect(saveRequestDetail).not.toHaveBeenCalled();
 });
 
 test("rejects missing images and route mismatch before dispatch", async () => {
