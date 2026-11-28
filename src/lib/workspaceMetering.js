@@ -9,12 +9,13 @@ const MAX_BODY_BYTES = 1024 * 1024;
 const INPUT_OVERHEAD_TOKENS = 2048;
 const UNSUPPORTED_CONTENT = new Set(["image_url", "input_image", "image", "input_audio", "audio", "video", "document", "file", "input_file"]);
 
-async function readBounded(request) {
-  const limit = 7 * MAX_BODY_BYTES;
+async function readBounded(request, usageOnly) {
+  const limit = (usageOnly ? 7 : 1) * MAX_BODY_BYTES;
+  const sizeError = usageOnly ? "Request exceeds 7 MiB" : "Text request exceeds 1 MiB";
   const encoding = request.headers.get("content-encoding");
   if (encoding && encoding.toLowerCase() !== "identity") throw new WorkspaceError("Unsupported content encoding", 415);
   const length = request.headers.get("content-length");
-  if (length !== null && (!/^\d+$/.test(length) || Number(length) > limit)) throw new WorkspaceError("Request exceeds 7 MiB", 413);
+  if (length !== null && (!/^\d+$/.test(length) || Number(length) > limit)) throw new WorkspaceError(sizeError, 413);
   if (!request.body) return "";
   const reader = request.body.getReader();
   const chunks = [];
@@ -24,7 +25,7 @@ async function readBounded(request) {
       const { value, done } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > limit) { void reader.cancel().catch(() => {}); throw new WorkspaceError("Request exceeds 7 MiB", 413); }
+      if (size > limit) { void reader.cancel().catch(() => {}); throw new WorkspaceError(sizeError, 413); }
       chunks.push(value);
     }
   } finally { reader.releaseLock(); }
@@ -47,15 +48,16 @@ export async function meterWorkspaceChat(request, dispatch) {
     const key = await getApiKeyByKey(presented);
     if (!key?.isActive || !key.userId) throw new WorkspaceError("Invalid API key", 401);
     const user = await getWorkspaceUser(key.userId);
-    const raw = await readBounded(request);
+    const raw = await readBounded(request, user.usageOnly);
     let body;
     const urlSources = new WeakMap();
-    try { body = JSON.parse(raw, function (key, value, context) {
+    try { body = JSON.parse(raw, !user.usageOnly ? undefined : function (key, value, context) {
       if (key === "url" && typeof value === "string" && context?.source) urlSources.set(this, context.source);
       return value;
     }); } catch { throw new WorkspaceError("Invalid JSON"); }
     if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.model !== "string" || !body.model || body.model.length > 256) throw new WorkspaceError("A valid model is required");
     const unsupported = hasUnsupportedContent(body) || body.audio || body.video || body.image || (body.modalities && (!Array.isArray(body.modalities) || body.modalities.some(m => m !== "text")));
+    if (unsupported && !user.usageOnly) throw new WorkspaceError("Fixed and Shared profiles support text requests only", 403);
     if (body.n !== undefined && body.n !== 1) throw new WorkspaceError("Metered requests require n = 1");
     if (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.some(t => !t || typeof t !== "object" || (t.type && t.type !== "function") || (!t.type && typeof t.name !== "string")))) throw new WorkspaceError("Only function tools are supported for metered keys", 403);
     if (body.stream !== undefined && typeof body.stream !== "boolean") throw new WorkspaceError("stream must be a boolean");
@@ -65,15 +67,15 @@ export async function meterWorkspaceChat(request, dispatch) {
     const path = new URL(request.url).pathname;
     let vision, inputBound;
     if (unsupported) {
-      const validated = validateVision(body, path, info, !user.usageOnly);
+      const validated = validateVision(body, path, info);
       if (hasUnsupportedContent(body, 0, validated.imagePart)) throw new WorkspaceError("Unsupported metered image request", 403);
       // Count non-image wire bytes; usage-only leaves unknown image tokens unestimated.
       const encodedUrl = urlSources.get(validated.imagePart.image_url);
       if (!encodedUrl) throw new WorkspaceError("Image URL source unavailable on this runtime", 403);
       const restBytes = Buffer.byteLength(raw) - Buffer.byteLength(encodedUrl);
       if (restBytes > MAX_BODY_BYTES) throw new WorkspaceError("Request text exceeds 1 MiB", 413);
-      inputBound = restBytes + INPUT_OVERHEAD_TOKENS + (validated.imageTokens ?? 0);
-      vision = { url: validated.url, provider: info.provider, model: info.model, inputBound, imageTokens: validated.imageTokens, quota: !user.usageOnly };
+      inputBound = restBytes + INPUT_OVERHEAD_TOKENS;
+      vision = { url: validated.url, provider: info.provider, model: info.model };
     } else {
       if (Buffer.byteLength(raw) > MAX_BODY_BYTES) throw new WorkspaceError("Text request exceeds 1 MiB", 413);
       inputBound = Buffer.byteLength(raw) + INPUT_OVERHEAD_TOKENS;
@@ -104,7 +106,7 @@ export async function meterWorkspaceChat(request, dispatch) {
     }
     if (body.stream === true && path.endsWith("/chat/completions")) body.stream_options = { ...body.stream_options, include_usage: true };
     // With no client output limit, usage-only holds contain the input estimate only.
-    reservation = await reserveWorkspaceTokens(key.id, inputBound + (output ?? 0), body.model);
+    reservation = await reserveWorkspaceTokens(key.id, inputBound + (output ?? 0), body.model, Boolean(vision));
     context = {
       keyId: key.id, dispatches: 0, usage: null, breakdown: null, outputCap: output, ...(vision && { vision }),
       onDispatch() { this.dispatches += 1; },

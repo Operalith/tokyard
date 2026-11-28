@@ -97,8 +97,8 @@ try {
   imagePrompt.headers.authorization = `Bearer ${key.key}`;
   await call("/v1/chat/completions", imagePrompt, 403);
   await call("/api/workspace/profiles/standard", json({ allowedModels: ["openai/gpt-4o"], dailyTokenLimit: 1 }, owner, "PATCH"));
-  const imageDenied = await call("/v1/chat/completions", imagePrompt, 429);
-  assert.match((await imageDenied.json()).error.message, /daily/i);
+  const imageDenied = await call("/v1/chat/completions", imagePrompt, 403);
+  assert.match((await imageDenied.json()).error.message, /text requests only/i);
   assert.equal(dispatched, 0);
   await call("/api/workspace/profiles/standard", json({ allowedModels: ["smoke/test-model", "smoke/no-usage"], dailyTokenLimit: 10000 }, owner, "PATCH"));
   const first = await call("/v1/chat/completions", inference(key.key));

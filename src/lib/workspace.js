@@ -233,7 +233,7 @@ export async function revokeWorkspaceKey(userId, id, actor = "owner") {
   db.transaction(() => { db.run("UPDATE apiKeys SET isActive = 0 WHERE id = ? AND userId = ?", [id, userId]); audit(db, actor, "key.revoked", id, { userId }); });
 }
 
-export async function reserveWorkspaceTokens(keyId, tokens, model) {
+export async function reserveWorkspaceTokens(keyId, tokens, model, requiresUsageOnly = false) {
   integer(tokens, "Reserved tokens", 1, 1_000_000_000_000);
   const db = await ensureWorkspace();
   if (db.driver === "sql.js") fail("Token budgets require a persistent SQLite driver", 503);
@@ -243,6 +243,7 @@ export async function reserveWorkspaceTokens(keyId, tokens, model) {
   db.transaction(() => {
     const user = db.get("SELECT u.isActive, u.profileId, COALESCE(u.tokenLimit, p.tokenLimit) AS tokenLimit, COALESCE(u.dailyTokenLimit, p.dailyTokenLimit) AS dailyTokenLimit, p.maxConcurrent, p.quotaMode, p.usageOnly, p.sharedTokenLimit, p.sharedDailyTokenLimit FROM workspaceUsers u JOIN workspaceProfiles p ON p.id = u.profileId WHERE u.id = ?", [key.userId]);
     if (!user?.isActive) fail("User access is disabled", 403);
+    if (requiresUsageOnly && !user.usageOnly) fail("Image prompts require a Usage only profile", 403);
     // ponytail: one server instance; use a shared transactional DB before adding replicas.
     const pending = db.get("SELECT COUNT(*) AS n FROM workspaceRequests WHERE userId = ? AND status = 'reserved'", [key.userId]).n;
     if (pending >= user.maxConcurrent) fail("Concurrent request limit reached", 429);

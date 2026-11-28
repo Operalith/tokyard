@@ -14,7 +14,7 @@ import { saveRequestDetail } from "@/lib/usageDb.js";
 const url = "data:image/png;base64,aGVsbG8=";
 const model = "claude-sonnet-4-20250514";
 const body = () => ({ model: `anthropic/${model}`, stream: false, messages: [{ role: "user", content: [{ type: "text", text: "describe" }, { type: "image_url", image_url: { url, detail: "low" } }] }] });
-const vision = { provider: "anthropic", model, url, inputBound: 5000, imageTokens: null };
+const vision = { provider: "anthropic", model, url };
 const run = (extra = {}) => handleChatCore({ body: body(), modelInfo: { provider: "anthropic", model }, credentials: { apiKey: "test" }, vision, ...extra });
 
 afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks(); });
@@ -35,12 +35,12 @@ test("routes admitted image through provider translator without retaining bodies
   expect(saveRequestDetail).not.toHaveBeenCalled();
 });
 
-test("fixed quota preserves the low-detail OpenAI wire image, cap and single-attempt transport", async () => {
+test("usage-only preserves the low-detail OpenAI wire image, cap and single-attempt transport", async () => {
   for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) vi.stubEnv(name, "");
   const model = "gpt-4.1", provider = "openai";
   const input = { ...body(), model: `${provider}/${model}`, max_tokens: 20 };
   proxyAwareFetch.mockResolvedValue(Response.json({ choices: [{ message: { role: "assistant", content: "ok" } }], usage: { prompt_tokens: 110, completion_tokens: 2 } }));
-  const result = await run({ body: input, modelInfo: { model, provider }, vision: { ...vision, provider, model, quota: true, imageTokens: 85 }, outputTokenCap: 20, onDispatch: vi.fn() });
+  const result = await run({ body: input, modelInfo: { model, provider }, vision: { ...vision, provider, model }, outputTokenCap: 20, onDispatch: vi.fn() });
   expect(result.success).toBe(true);
   expect(proxyAwareFetch).toHaveBeenCalledOnce();
   const [endpoint, options] = proxyAwareFetch.mock.calls[0];

@@ -76,7 +76,7 @@ function visionImageCount(value, url, match = /^data:([^;]+);base64,(.+)$/.exec(
 export async function handleChatCore({ body, modelInfo, credentials, vision, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, onUsage, onDispatch, outputTokenCap, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
-  if (vision && (vision.provider !== provider || vision.model !== model || typeof vision.url !== "string" || (vision.imageTokens !== null && (!Number.isSafeInteger(vision.imageTokens) || vision.imageTokens < 1)))) {
+  if (vision && (vision.provider !== provider || vision.model !== model || typeof vision.url !== "string")) {
     return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision route mismatch");
   }
   if (vision) {
@@ -412,16 +412,9 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
   }
 
   if (outputTokenCap) capOutputTokens(translatedBody, outputTokenCap);
-  const validateOutbound = vision ? (url, outbound) => {
+  const validateOutbound = vision ? (_url, outbound) => {
     if (proxyOptions.connectionProxyEnabled || proxyOptions.vercelRelayUrl || proxyOptions.proxyPoolId || ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"].some(name => process.env[name])) return false;
-    if (visionImageCount(outbound, vision.url) !== 1) return false;
-    if (providerOverrides) return false;
-    if (vision.imageTokens === null) return !vision.quota;
-    if (provider !== "openai" || !Number.isSafeInteger(outputTokenCap) || (outbound.max_completion_tokens ?? outbound.max_tokens) !== outputTokenCap) return false;
-    if (Buffer.byteLength(JSON.stringify(outbound)) - Buffer.byteLength(vision.url) + vision.imageTokens > vision.inputBound) return false;
-    if (url !== "https://api.openai.com/v1/chat/completions" || outbound.model !== model) return false;
-    const parts = outbound.messages?.flatMap(message => Array.isArray(message.content) ? message.content : []) || [];
-    return parts.filter(part => part.type === "image_url" && part.image_url?.url === vision.url && part.image_url.detail === "low").length === 1;
+    return !providerOverrides && visionImageCount(outbound, vision.url) === 1;
   } : null;
 
   // Execute request

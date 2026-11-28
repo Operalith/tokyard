@@ -285,7 +285,8 @@ test("usage-only allows registered non-OpenAI vision without inventing image tok
   const raw = await original.clone().text();
   const inputBound = Buffer.byteLength(raw) - Buffer.byteLength(JSON.stringify(imageUrl)) + 2048;
   const response = await meter(original, async req => {
-    expect(req.tokyardMeter.vision).toEqual({ url: imageUrl, provider: "gemini", model: "gemini-2.5-flash", inputBound, imageTokens: null, quota: false });
+    expect((await w.getUserBudget(user.id)).reserved).toBe(inputBound);
+    expect(req.tokyardMeter.vision).toEqual({ url: imageUrl, provider: "gemini", model: "gemini-2.5-flash" });
     expect((await req.json()).messages[0].content[1].image_url.detail).toBe("low");
     req.tokyardMeter.onDispatch();
     req.tokyardMeter.onUsage({ prompt_tokens: 5000, completion_tokens: 10 });
@@ -295,25 +296,26 @@ test("usage-only allows registered non-OpenAI vision without inventing image tok
   expect(await w.getUserBudget(user.id)).toMatchObject({ consumed: 5010, reserved: 0 });
 });
 
-test.each(["fixed", "shared"])("%s rejects unverified or text-only image routes", async quotaMode => {
+test.each(["fixed", "shared"])("%s rejects all image prompts before reservation", async quotaMode => {
   await w.saveProfile({ quotaMode, sharedTokenLimit: 1000000 }, "standard");
   const dispatch = vi.fn();
-  for (const model of ["gemini/gemini-2.5-flash", "openai/gpt-4", "openai/gpt-4o-imaginary"]) {
+  for (const model of ["openai/gpt-4o", "gemini/gemini-2.5-flash", "openai/gpt-4"]) {
     expect((await meter(request(key.key, imageBody(model)), dispatch)).status).toBe(403);
   }
   expect(dispatch).not.toHaveBeenCalled();
   expect((await w.getUserBudget(user.id)).reserved).toBe(0);
 });
 
-test("model-specific image bound blocks an undersized quota", async () => {
-  await w.saveProfile({ tokenLimit: 3000 }, "standard");
-  const dispatch = vi.fn();
-  expect((await meter(request(key.key, { ...imageBody("openai/gpt-4o-mini"), max_tokens: 1 }), dispatch)).status).toBe(429);
-  expect(dispatch).not.toHaveBeenCalled();
+test("reservation rechecks Usage only after a profile change", async () => {
+  await w.saveProfile({ usageOnly: true }, "standard");
+  await w.saveProfile({ usageOnly: false }, "standard");
+  await expect(w.reserveWorkspaceTokens(key.id, 1, "openai/gpt-4o", true)).rejects.toMatchObject({ status: 403 });
+  expect((await w.getUserBudget(user.id)).reserved).toBe(0);
 });
 
 test("wire, decoded image and remaining text limits survive escaped URLs", async () => {
   const dispatch = vi.fn(async () => Response.json({}));
+  await w.saveProfile({ usageOnly: true }, "standard");
   const rawRequest = raw => new Request("http://localhost/v1/chat/completions", { method: "POST", headers: { authorization: `Bearer ${key.key}` }, body: raw });
   const body = imageBody("openai/gpt-4o");
   const [text, image] = body.messages[0].content;
@@ -332,6 +334,7 @@ test("wire, decoded image and remaining text limits survive escaped URLs", async
 });
 
 test("JSON-escaped image URLs reserve exactly the same as canonical URLs", async () => {
+  await w.saveProfile({ usageOnly: true }, "standard");
   const base = JSON.stringify({ ...imageBody("openai/gpt-4o"), max_tokens: 1, messages: [{ role: "user", content: [{ type: "text", text: imageUrl }, { type: "image_url", image_url: { url: imageUrl } }] }] });
   const rawUrl = JSON.stringify(imageUrl);
   const escaped = rawUrl.replaceAll("/", "\\/").replace("data:", "\\u0064ata:");
@@ -340,26 +343,14 @@ test("JSON-escaped image URLs reserve exactly the same as canonical URLs", async
   for (const payload of [base, raw]) {
     const req = new Request("http://localhost/v1/chat/completions", { method: "POST", headers: { authorization: `Bearer ${key.key}` }, body: payload });
     const response = await meter(req, async metered => {
-      reserves.push(metered.tokyardMeter.vision.inputBound);
+      reserves.push((await w.getUserBudget(user.id)).reserved);
       expect(metered.tokyardMeter.vision.url).toBe(imageUrl);
       return Response.json({});
     });
     expect(response.status).toBe(200);
   }
-  expect(reserves[0]).toBe(Buffer.byteLength(base) - Buffer.byteLength(rawUrl) + 2048 + 85);
+  expect(reserves[0]).toBe(Buffer.byteLength(base) - Buffer.byteLength(rawUrl) + 2048 + 1);
   expect(reserves[1]).toBe(reserves[0]);
-});
-
-test.each([["gpt-4o", 85], ["gpt-4.1", 85], ["gpt-4o-mini", 2833]])("reserves verified %s low-detail image cost", async (model, imageTokens) => {
-  const original = request(key.key, { ...imageBody(`openai/${model}`), max_tokens: 1 });
-  const raw = await original.clone().text();
-  const inputBound = Buffer.byteLength(raw) - Buffer.byteLength(JSON.stringify(imageUrl)) + 2048 + imageTokens;
-  const response = await meter(original, async req => {
-    expect(req.tokyardMeter.vision).toEqual({ url: imageUrl, provider: "openai", model, inputBound, imageTokens, quota: true });
-    expect((await w.getUserBudget(user.id)).reserved).toBe(inputBound + 1);
-    return Response.json({});
-  });
-  expect(response.status).toBe(200);
 });
 
 test("persistent ledger unavailable refuses dispatch", async () => {
