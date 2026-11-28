@@ -1,84 +1,58 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 
-beforeEach(() => {
+vi.mock("@/lib/usageDb.js", () => ({
+  trackPendingRequest: vi.fn(), appendRequestLog: vi.fn(async () => {}),
+  saveRequestDetail: vi.fn(async () => {}), saveRequestUsage: vi.fn(async () => {}),
+}));
+vi.mock("open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: vi.fn() }));
+
+import "open-sse/index.js";
+import { handleChatCore } from "open-sse/handlers/chatCore.js";
+import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
+import { saveRequestDetail } from "@/lib/usageDb.js";
+
+const url = "data:image/png;base64,aGVsbG8=";
+const model = "claude-sonnet-4-20250514";
+const body = () => ({ model: `anthropic/${model}`, stream: false, messages: [{ role: "user", content: [{ type: "text", text: "describe" }, { type: "image_url", image_url: { url, detail: "low" } }] }] });
+const vision = { provider: "anthropic", model, url, inputBound: 5000, imageTokens: null };
+const run = (extra = {}) => handleChatCore({ body: body(), modelInfo: { provider: "anthropic", model }, credentials: { apiKey: "test" }, vision, ...extra });
+
+afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks(); });
+
+test("routes admitted image through provider translator without retaining bodies", async () => {
   for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) vi.stubEnv(name, "");
+  proxyAwareFetch.mockResolvedValue(new Response(JSON.stringify({ id: "msg", type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 2 } }), { headers: { "content-type": "application/json" } }));
+  const onDispatch = vi.fn(), onUsage = vi.fn();
+  const result = await run({ onDispatch, onUsage, outputTokenCap: 20, headroomEnabled: true, pxpipeEnabled: true });
+  expect(result.success).toBe(true);
+  const [endpoint, options] = proxyAwareFetch.mock.calls[0];
+  expect(endpoint).toBe("https://api.anthropic.com/v1/messages");
+  const outgoing = JSON.parse(options.body);
+  expect(outgoing.messages[0].content).toContainEqual({ type: "image", source: { type: "base64", media_type: "image/png", data: "aGVsbG8=" } });
+  expect(outgoing.max_tokens).toBeLessThanOrEqual(20);
+  expect(onDispatch).toHaveBeenCalledOnce();
+  expect(onUsage).toHaveBeenCalled();
+  expect(saveRequestDetail).not.toHaveBeenCalled();
 });
-afterEach(() => vi.unstubAllEnvs());
-import { dispatchMeteredVision } from "../../src/sse/handlers/meteredVision.js";
 
-const url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
-function setup(stream = false) {
-  const body = { model: "openai/gpt-4o", messages: [{ role: "user", content: [{ type: "text", text: "private text" }, { type: "image_url", image_url: { url } }] }], stream, max_tokens: 12 };
-  const meter = { vision: { url, model: "gpt-4o", inputBound: 4096 }, outputCap: 12, onDispatch: vi.fn(), onUsage: vi.fn() };
-  const credentials = { authType: "apikey", apiKey: "secret", providerSpecificData: {} };
-  return { body, meter, credentials };
-}
+test("fixed quota preserves the low-detail OpenAI wire image, cap and single-attempt transport", async () => {
+  for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) vi.stubEnv(name, "");
+  const model = "gpt-4.1", provider = "openai";
+  const input = { ...body(), model: `${provider}/${model}`, max_tokens: 20 };
+  proxyAwareFetch.mockResolvedValue(Response.json({ choices: [{ message: { role: "assistant", content: "ok" } }], usage: { prompt_tokens: 110, completion_tokens: 2 } }));
+  const result = await run({ body: input, modelInfo: { model, provider }, vision: { ...vision, provider, model, quota: true, imageTokens: 85 }, outputTokenCap: 20, onDispatch: vi.fn() });
+  expect(result.success).toBe(true);
+  expect(proxyAwareFetch).toHaveBeenCalledOnce();
+  const [endpoint, options] = proxyAwareFetch.mock.calls[0];
+  expect(endpoint).toBe("https://api.openai.com/v1/chat/completions");
+  expect(options.singleAttempt).toBe(true);
+  expect(JSON.parse(options.body).messages[0].content[1].image_url).toEqual({ url, detail: "low" });
+});
 
-describe("metered vision dispatch", () => {
-  it("sends one normalized image directly, bounded, and records usage", async () => {
-    const args = setup();
-    const transport = vi.fn(async () => new Response(JSON.stringify({ usage: { prompt_tokens: 100, completion_tokens: 2 } }), { headers: { "content-type": "application/json" } }));
-    const response = await dispatchMeteredVision({ ...args, transport });
-    expect(response.status).toBe(200);
-    expect(transport).toHaveBeenCalledOnce();
-    const [endpoint, options] = transport.mock.calls[0];
-    expect(endpoint).toBe("https://api.openai.com/v1/chat/completions");
-    expect(options.redirect).toBe("manual");
-    const sent = JSON.parse(options.body);
-    expect(sent.model).toBe("gpt-4o");
-    expect(sent.max_tokens).toBe(12);
-    expect(sent.messages[0].content[1].image_url).toEqual({ url, detail: "low" });
-    expect(args.meter.onDispatch).toHaveBeenCalledOnce();
-    expect(args.meter.onUsage).toHaveBeenCalledWith({ prompt_tokens: 100, completion_tokens: 2 });
-  });
-
-  it("collects stream usage without diagnostic sinks", async () => {
-    const args = setup(true);
-    const text = 'data: {"choices":[],"usage":{"prompt_tokens":90,"completion_tokens":3}}\n\ndata: [DONE]\n\n';
-    const transport = vi.fn(async () => new Response(new ReadableStream({ start(controller) { const bytes = new TextEncoder().encode(text); controller.enqueue(bytes.slice(0, 37)); controller.enqueue(bytes.slice(37)); controller.close(); } }), { headers: { "content-type": "text/event-stream" } }));
-    const response = await dispatchMeteredVision({ ...args, transport });
-    expect(await response.text()).toBe(text);
-    expect(args.meter.onUsage).toHaveBeenCalledWith({ prompt_tokens: 90, completion_tokens: 3 });
-    expect(JSON.parse(transport.mock.calls[0][1].body).stream_options).toEqual({ include_usage: true });
-  });
-
-  it("rejects altered images, extra images, out-of-bound text and proxy configuration before dispatch", async () => {
-    for (const change of [
-      a => { a.body.messages[0].content[1].image_url.url += "x"; },
-      a => { a.body.messages[0].content.push(a.body.messages[0].content[1]); },
-      a => { a.meter.vision.inputBound = 1; },
-      a => { a.credentials.providerSpecificData.connectionProxyEnabled = true; },
-      a => { a.body.tools = []; },
-    ]) {
-      const args = setup(); change(args);
-      const transport = vi.fn();
-      expect((await dispatchMeteredVision({ ...args, transport })).status).toBe(403);
-      expect(transport).not.toHaveBeenCalled();
-      expect(args.meter.onDispatch).not.toHaveBeenCalled();
-    }
-  });
-
-  it("allows usage-only without an output limit and rejects mismatches", async () => {
-    const args = setup();
-    args.meter.outputCap = null;
-    delete args.body.max_tokens;
-    const transport = vi.fn(async () => new Response('{}'));
-    expect((await dispatchMeteredVision({ ...args, transport })).status).toBe(200);
-    expect(JSON.parse(transport.mock.calls[0][1].body)).not.toHaveProperty("max_tokens");
-    args.body.max_tokens = 12;
-    expect((await dispatchMeteredVision({ ...args, transport })).status).toBe(403);
-    args.meter.outputCap = 13;
-    expect((await dispatchMeteredVision({ ...args, transport })).status).toBe(403);
-    expect(transport).toHaveBeenCalledOnce();
-  });
-
-  it("does not retry or expose provider errors", async () => {
-    const args = setup();
-    const transport = vi.fn(async () => new Response("private text " + url, { status: 401 }));
-    const response = await dispatchMeteredVision({ ...args, transport });
-    expect(response.status).toBe(401);
-    expect(await response.text()).not.toContain("private text");
-    expect(transport).toHaveBeenCalledOnce();
-    expect(args.meter.onDispatch).toHaveBeenCalledOnce();
-  });
+test("rejects missing images and route mismatch before dispatch", async () => {
+  const onDispatch = vi.fn();
+  expect((await run({ body: { ...body(), messages: [] }, onDispatch })).success).toBe(false);
+  expect((await run({ vision: { ...vision, model: "wrong" }, onDispatch })).success).toBe(false);
+  expect(onDispatch).not.toHaveBeenCalled();
+  expect(proxyAwareFetch).not.toHaveBeenCalled();
 });

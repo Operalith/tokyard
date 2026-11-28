@@ -312,6 +312,25 @@ test("model-specific image bound blocks an undersized quota", async () => {
   expect(dispatch).not.toHaveBeenCalled();
 });
 
+test("wire, decoded image and remaining text limits survive escaped URLs", async () => {
+  const dispatch = vi.fn(async () => Response.json({}));
+  const rawRequest = raw => new Request("http://localhost/v1/chat/completions", { method: "POST", headers: { authorization: `Bearer ${key.key}` }, body: raw });
+  const body = imageBody("openai/gpt-4o");
+  const [text, image] = body.messages[0].content;
+  const bytes = Buffer.alloc(4 * 1024 * 1024 + 1);
+  Buffer.from(imageUrl.split(",")[1], "base64").copy(bytes);
+  image.image_url.url = `data:image/png;base64,${bytes.subarray(0, -1).toString("base64")}`;
+  const escaped = () => JSON.stringify(body).replaceAll("/", "\\/");
+  expect((await meter(rawRequest(escaped()), dispatch)).status).toBe(200);
+  image.image_url.url = `data:image/png;base64,${bytes.toString("base64")}`;
+  expect((await meter(rawRequest(escaped()), dispatch)).status).toBe(413);
+  image.image_url.url = imageUrl;
+  text.text = "x".repeat(1024 * 1024);
+  expect((await meter(rawRequest(escaped()), dispatch)).status).toBe(413);
+  expect((await meter(rawRequest(" ".repeat(7 * 1024 * 1024) + escaped()), dispatch)).status).toBe(413);
+  expect(dispatch).toHaveBeenCalledOnce();
+});
+
 test("JSON-escaped image URLs reserve exactly the same as canonical URLs", async () => {
   const base = JSON.stringify({ ...imageBody("openai/gpt-4o"), max_tokens: 1, messages: [{ role: "user", content: [{ type: "text", text: imageUrl }, { type: "image_url", image_url: { url: imageUrl } }] }] });
   const rawUrl = JSON.stringify(imageUrl);

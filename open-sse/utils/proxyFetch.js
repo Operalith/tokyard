@@ -483,6 +483,12 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
   }
   const targetUrl = typeof url === "string" ? url : url.toString();
 
+  // Metered images must not be replayed, redirected, or retried with weaker TLS.
+  if (options.singleAttempt) {
+    if (resolveConnectionProxyUrl(targetUrl, proxyOptions) || getEnvProxyUrl(targetUrl) || proxyOptions?.vercelRelayUrl || proxyOptions?.proxyPoolId) throw new Error("Metered vision requires a direct connection");
+    return rawFetch(url, { ...options, redirect: "error", dispatcher: await getDispatcher(null, false) });
+  }
+
   // Vercel relay: forward request via relay headers
   const vercelRelayUrl = normalizeString(proxyOptions?.vercelRelayUrl);
   if (vercelRelayUrl) {
