@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.6 — 2026-11-28
 
 - Sync gateway, model catalogs, provider integrations, and dependency updates with 9Router v0.5.123 (upstream commit `5ae63d2`).
 - Workspace keys keep single-request accounting. Gemini Hydrogen uses a single generation hop, and Kiro keeps its existing transport for workspace keys.
