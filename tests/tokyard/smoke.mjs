@@ -99,8 +99,17 @@ try {
   await call("/api/workspace/profiles/standard", json({ allowedModels: ["openai/gpt-4o"], dailyTokenLimit: 1 }, owner, "PATCH"));
   const imageDenied = await call("/v1/chat/completions", imagePrompt, 403);
   assert.match((await imageDenied.json()).error.message, /text requests only/i);
+  await call("/api/workspace/profiles/standard", json({ usageOnly: true, allowedModels: ["codex/gpt-6.2-sol"] }, owner, "PATCH"));
+  const responseImage = json({ model: "codex/gpt-6.2-sol", stream: true, store: false, input: [{
+    type: "message", role: "user", content: [{ type: "input_image", image_url: JSON.parse(imagePrompt.body).messages[0].content[0].image_url.url }],
+  }] });
+  responseImage.headers.authorization = `Bearer ${key.key}`;
+  // The request reaches connection selection through the public Responses rewrite.
+  const noConnection = await call("/v1/responses", responseImage, 404);
+  assert.match((await noConnection.json()).error.message, /no active credentials/i);
+  assert.ok(noConnection.headers.get("x-tokyard-request-id"));
   assert.equal(dispatched, 0);
-  await call("/api/workspace/profiles/standard", json({ allowedModels: ["smoke/test-model", "smoke/no-usage"], dailyTokenLimit: 10000 }, owner, "PATCH"));
+  await call("/api/workspace/profiles/standard", json({ usageOnly: false, allowedModels: ["smoke/test-model", "smoke/no-usage"], dailyTokenLimit: 10000 }, owner, "PATCH"));
   const first = await call("/v1/chat/completions", inference(key.key));
   assert.equal((await first.json()).choices[0].message.content, "Hello");
   const second = await call("/v1/chat/completions", inference(key2.key, true));

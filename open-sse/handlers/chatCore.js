@@ -76,12 +76,15 @@ function visionImageCount(value, url, match = /^data:([^;]+);base64,(.+)$/.exec(
 export async function handleChatCore({ body, modelInfo, credentials, vision, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, onUsage, onDispatch, outputTokenCap, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
+  const sourceFormat = sourceFormatOverride || detectFormat(body);
+  const nativeVision = vision && provider === "codex" && sourceFormat === FORMATS.OPENAI_RESPONSES;
   if (vision && (vision.provider !== provider || vision.model !== model || typeof vision.url !== "string")) {
     return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision route mismatch");
   }
   if (vision) {
-    // shortcut: specialized executors may log payloads or change transport; audit each before enabling.
-    if (getExecutor(provider).constructor !== DefaultExecutor) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision executor unavailable");
+    // ponytail: audit other specialized executors for payload logging and retries before enabling.
+    if (getExecutor(provider).constructor !== DefaultExecutor && !nativeVision) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision executor unavailable");
+    if (nativeVision && outputTokenCap) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "The Codex connection does not accept an explicit output token limit");
     log = null;
     rtkEnabled = headroomEnabled = cavemanEnabled = ponytailEnabled = customPromptEnabled = pxpipeEnabled = false;
   }
@@ -94,8 +97,6 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
     }
   })();
   const reqTag = log?.tagForSession ? log.tagForSession(sessionSeed) : (log?.nextTag ? log.nextTag() : "");
-
-  const sourceFormat = sourceFormatOverride || detectFormat(body);
 
   // Check for bypass patterns (warmup, skip, cc naming)
   const bypassResponse = vision ? null : handleBypassRequest(body, model, userAgent, ccFilterNaming);
@@ -412,8 +413,9 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
   }
 
   if (outputTokenCap) capOutputTokens(translatedBody, outputTokenCap);
-  const validateOutbound = vision ? (_url, outbound) => {
-    if (proxyOptions.connectionProxyEnabled || proxyOptions.vercelRelayUrl || proxyOptions.proxyPoolId || ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"].some(name => process.env[name])) return false;
+  const validateOutbound = vision ? (url, outbound) => {
+    if (proxyOptions.connectionProxyEnabled || proxyOptions.vercelRelayUrl || proxyOptions.proxyPoolId || proxyOptions.strictProxy || ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"].some(name => process.env[name])) return false;
+    if (nativeVision && url !== PROVIDERS[provider].baseUrl) return false;
     return !providerOverrides && visionImageCount(outbound, vision.url) === 1;
   } : null;
 
@@ -528,7 +530,10 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
   // Provider returned error
   if (!providerResponse.ok) {
     trackPendingRequest(model, provider, connectionId, false, true);
-    if (vision) return createErrorResult(providerResponse.status, "Metered vision upstream request failed");
+    if (vision) {
+      await providerResponse.body?.cancel().catch(() => {});
+      return createErrorResult(providerResponse.status, "Metered vision upstream request failed");
+    }
     const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor);
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
     if (!vision) saveRequestDetail(buildRequestDetail({

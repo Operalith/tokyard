@@ -3,7 +3,7 @@ import { getWorkspaceUser, getUserBudget, reserveWorkspaceTokens, settleWorkspac
 import { extractClientApiKey, getKeyAccessContext, enforceKeyAccess } from "@/sse/services/keyAccess.js";
 import { getModelInfo, getComboModels } from "@/sse/services/model.js";
 import { canonicalizeUsage } from "open-sse/utils/usageTracking.js";
-import { validateVision } from "./workspaceVision.js";
+import { isResponsesVisionPath, validateVision } from "./workspaceVision.js";
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const INPUT_OVERHEAD_TOKENS = 2048;
@@ -52,25 +52,26 @@ export async function meterWorkspaceChat(request, dispatch) {
     let body;
     const urlSources = new WeakMap();
     try { body = JSON.parse(raw, !user.usageOnly ? undefined : function (key, value, context) {
-      if (key === "url" && typeof value === "string" && context?.source) urlSources.set(this, context.source);
+      if ((key === "url" || key === "image_url") && typeof value === "string" && context?.source) urlSources.set(this, context.source);
       return value;
     }); } catch { throw new WorkspaceError("Invalid JSON"); }
     if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.model !== "string" || !body.model || body.model.length > 256) throw new WorkspaceError("A valid model is required");
     const unsupported = hasUnsupportedContent(body) || body.audio || body.video || body.image || (body.modalities && (!Array.isArray(body.modalities) || body.modalities.some(m => m !== "text")));
     if (unsupported && !user.usageOnly) throw new WorkspaceError("Fixed and Shared profiles support text requests only", 403);
+    const path = new URL(request.url).pathname;
+    const responsesVision = unsupported && isResponsesVisionPath(path);
     if (body.n !== undefined && body.n !== 1) throw new WorkspaceError("Metered requests require n = 1");
-    if (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.some(t => !t || typeof t !== "object" || (t.type && t.type !== "function") || (!t.type && typeof t.name !== "string")))) throw new WorkspaceError("Only function tools are supported for metered keys", 403);
+    if (!responsesVision && body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.some(t => !t || typeof t !== "object" || (t.type && t.type !== "function") || (!t.type && typeof t.name !== "string")))) throw new WorkspaceError("Only function tools are supported for metered keys", 403);
     if (body.stream !== undefined && typeof body.stream !== "boolean") throw new WorkspaceError("stream must be a boolean");
     if (body.previous_response_id || body.conversation || body.background) throw new WorkspaceError("Metered requests require explicit text history and synchronous execution", 403);
     const info = await getModelInfo(body.model);
     if (!info?.provider || info.provider === "systemone" || await getComboModels(body.model)) throw new WorkspaceError("Use a direct text model with metered keys; combo and smart routing are not yet supported", 403);
-    const path = new URL(request.url).pathname;
     let vision, inputBound;
     if (unsupported) {
       const validated = validateVision(body, path, info);
       if (hasUnsupportedContent(body, 0, validated.imagePart)) throw new WorkspaceError("Unsupported metered image request", 403);
       // Count non-image wire bytes; usage-only leaves unknown image tokens unestimated.
-      const encodedUrl = urlSources.get(validated.imagePart.image_url);
+      const encodedUrl = urlSources.get(validated.urlOwner);
       if (!encodedUrl) throw new WorkspaceError("Image URL source unavailable on this runtime", 403);
       const restBytes = Buffer.byteLength(raw) - Buffer.byteLength(encodedUrl);
       if (restBytes > MAX_BODY_BYTES) throw new WorkspaceError("Request text exceeds 1 MiB", 413);
