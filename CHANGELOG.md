@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sync gateway, model catalogs, provider integrations, and dependency updates with 9Router v0.5.123 (upstream commit `5ae63d2`).
+- Workspace keys keep single-request accounting. Gemini Hydrogen uses a single generation hop, and Kiro keeps its existing transport for workspace keys.
 - Allow workspace members to send one inline, low-detail PNG or JPEG through Chat Completions to an allowed direct vision route. Usage only profiles track provider-reported tokens; Fixed and Shared profiles require a verified image-token bound before dispatch. No schema migration.
 
 ## 0.1.0-alpha.5 — 2026-11-28
