@@ -69,6 +69,12 @@ export function createSSEStream(options = {}) {
   // Keep billing observations separate from client-facing estimates and buffers.
   const observeUsage = parsed => {
     if (!onUsage || !parsed) return;
+    if (reqLogger?.privateVision && parsed.response && isOpenAIResponsesTerminalEvent(null, parsed)) {
+      // The workspace meter validates both raw counts. Don't fill in missing usage with zeroes.
+      providerFinished = true;
+      providerUsage = parsed.response.usage ?? null;
+      return;
+    }
     providerUsage = mergeUsage(providerUsage, extractUsage(parsed));
     if (parsed.choices?.some(c => c.finish_reason) || parsed.delta?.stop_reason ||
         parsed.done || parsed.candidates?.some(c => c.finishReason) || parsed.response?.candidates?.some(c => c.finishReason) ||

@@ -3,6 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { beforeEach, afterEach, test, expect, vi } from "vitest";
 
+const providerFetch = vi.hoisted(() => vi.fn());
+vi.mock("open-sse/utils/proxyFetch.js", async importOriginal => ({ ...(await importOriginal()), proxyAwareFetch: providerFetch }));
+
 vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async model => ({ provider: model === "smart" ? "systemone" : model.split("/")[0], model: model.split("/").slice(1).join("/") || model }), getComboModels: async model => model === "combo" ? ["openai/test"] : null }));
 vi.mock("@/sse/services/keyAccess.js", async () => ({
   extractClientApiKey: request => request.headers.get("authorization")?.slice(7),
@@ -278,6 +281,89 @@ test("invalid, multimodal, stateful and smart requests fail before dispatch", as
 
 const imageUrl = "data:image/png;base64,iVBORw0KGgo=";
 const imageBody = model => ({ model, messages: [{ role: "user", content: [{ type: "text", text: "Describe" }, { type: "image_url", image_url: { url: imageUrl } }] }] });
+
+const responsesImage = { type: "input_image", image_url: imageUrl };
+const responsesVisionBody = () => ({
+  model: "codex/gpt-6.2-sol",
+  stream: true,
+  store: false,
+  tool_choice: "auto",
+  parallel_tool_calls: false,
+  reasoning: { effort: "medium" },
+  include: ["reasoning.encrypted_content"],
+  prompt_cache_key: "vision-test",
+  input: [
+    { type: "additional_tools", role: "developer", tools: [{ type: "function", name: "inspect", parameters: { type: "object" } }] },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "Describe the image" }, { ...responsesImage }] },
+    { type: "function_call", name: "inspect", arguments: "{}", call_id: "call_1" },
+    { type: "function_call_output", call_id: "call_1", output: "ready" },
+  ],
+});
+
+test.each([true, false])("the Responses route sends a Codex image once and settles only complete usage (%s)", async (complete) => {
+  await w.saveProfile({ usageOnly: true, allowedModels: ["codex/gpt-6.2-sol"] }, "standard");
+  const { createProviderConnection } = await import("@/lib/localDb");
+  await createProviderConnection({ provider: "codex", authType: "oauth", accessToken: "fixture", isActive: true });
+  const { POST } = await import("@/app/api/v1/responses/route.js");
+  const req = new Request("http://localhost/v1/responses", {
+    method: "POST",
+    headers: { authorization: `Bearer ${key.key}`, "user-agent": "codex-tui/0.167.1", "content-type": "application/json" },
+    body: JSON.stringify(responsesVisionBody()).replaceAll("/", "\\/"),
+  });
+  const usage = complete ? { input_tokens: 120, output_tokens: 9, total_tokens: 129 } : { input_tokens: 120 };
+  const upstream = { type: "response.completed", response: { id: "resp_fixture", status: "completed", output: [], usage } };
+  for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) vi.stubEnv(name, "");
+  providerFetch.mockResolvedValueOnce(new Response(`event: response.completed\ndata: ${JSON.stringify(upstream)}\n\n`, { headers: { "content-type": "text/event-stream" } }));
+  try {
+    const response = await POST(req);
+    expect(response.status, response.ok ? undefined : await response.clone().text()).toBe(200);
+    expect(response.headers.get("content-type")).toContain("text/event-stream");
+    expect(await response.text()).toContain('"type":"response.completed"');
+    expect(providerFetch).toHaveBeenCalledOnce();
+    const [endpoint, options] = providerFetch.mock.calls[0];
+    expect(endpoint).toBe("https://chatgpt.com/backend-api/codex/responses");
+    expect(options.singleAttempt).toBe(true);
+    const sent = JSON.parse(options.body);
+    expect(sent.input.find(item => item.role === "user").content).toContainEqual(responsesImage);
+    expect(sent.input[0].tools[0].name).toBe("inspect");
+    expect(sent.store).toBe(false);
+    const budget = await w.getUserBudget(user.id);
+    if (complete) expect(budget).toMatchObject({ inputTokens: 120, outputTokens: 9, consumed: 129, reserved: 0 });
+    else {
+      expect(budget.consumed).toBe(0);
+      expect(budget.reserved).toBeGreaterThan(0);
+      expect((await w.listWorkspaceRequests(user.id))[0].status).toBe("uncertain");
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    providerFetch.mockReset();
+  }
+});
+
+test("Responses image admission blocks URLs, extra attachments, stored state and hosted tools", async () => {
+  await w.saveProfile({ usageOnly: true }, "standard");
+  const dispatch = vi.fn(async () => Response.json({}));
+  const submit = body => meter(new Request("http://localhost/v1/responses", {
+    method: "POST", headers: { authorization: `Bearer ${key.key}` }, body: JSON.stringify(body),
+  }), dispatch);
+  for (const alter of [
+    body => { body.input[1].content[1].image_url = "https://example.com/image.png"; },
+    body => { body.input[1].content.push({ ...responsesImage }); },
+    body => { body.input[1].content[1].file_id = "file-test"; },
+    body => { body.previous_response_id = "resp_test"; },
+    body => { body.store = true; },
+    body => { body.input[0].tools.push({ type: "web_search" }); },
+    body => { body.input.push({ type: "item_reference", id: "msg_test" }); },
+  ]) {
+    const body = responsesVisionBody();
+    alter(body);
+    expect((await submit(body)).status).toBeGreaterThanOrEqual(400);
+  }
+  await w.saveProfile({ usageOnly: false }, "standard");
+  expect((await submit(responsesVisionBody())).status).toBe(403);
+  expect(dispatch).not.toHaveBeenCalled();
+  expect((await w.getUserBudget(user.id)).reserved).toBe(0);
+});
 
 test("usage-only allows registered non-OpenAI vision without inventing image tokens", async () => {
   await w.saveProfile({ usageOnly: true, tokenLimit: 0 }, "standard");

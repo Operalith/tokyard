@@ -277,6 +277,9 @@ export class CodexExecutor extends BaseExecutor {
   }
 
   async execute(args) {
+    // Metered image requests already carry inline Responses parts. Skip remote
+    // image prefetch and SSE retries; BaseExecutor validates the final payload.
+    if (args.validateOutbound) return super.execute(args);
     const imgCount = Array.isArray(args.body?.input) ? args.body.input.reduce((n, it) => n + (Array.isArray(it.content) ? it.content.filter(c => c.type === "image_url").length : 0), 0) : 0;
     const inputLen = Array.isArray(args.body?.input) ? args.body.input.length : 0;
     dbg("CODEX", `execute start | inputItems=${inputLen} | images=${imgCount} | sessionId=${this._currentSessionId || "pending"}`);
