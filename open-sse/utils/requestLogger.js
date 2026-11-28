@@ -85,7 +85,7 @@ function safeLogUrl(value) {
 }
 
 // No-op logger when logging is disabled
-function createNoOpLogger() {
+export function createNoOpLogger() {
   return {
     sessionPath: null,
     logClientRawRequest() {},

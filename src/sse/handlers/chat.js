@@ -111,6 +111,15 @@ async function handleChatRequest(request, clientRawRequest = null) {
   const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr);
   if (keyAccessDenied) return keyAccessDenied;
 
+  if (request.tokyardMeter?.vision) {
+    const info = await getModelInfo(modelStr);
+    const vision = request.tokyardMeter.vision;
+    if (settings.outboundProxyEnabled || info.provider !== vision.provider || info.model !== vision.model || await getComboModels(modelStr)) {
+      return errorResponse(HTTP_STATUS.BAD_REQUEST, "Metered vision route mismatch");
+    }
+    return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey);
+  }
+
   // Bypass naming/warmup requests before combo rotation to avoid wasting rotation slots
   const userAgent = request?.headers?.get("user-agent") || "";
   const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
@@ -325,6 +334,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
+      vision: request?.tokyardMeter?.vision,
       modelInfo: { provider, model },
       credentials: refreshedCredentials,
       log,
@@ -351,7 +361,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       pxpipeMinChars: chatSettings.pxpipeMinChars,
       pxpipeTimeoutMs: chatSettings.pxpipeTimeoutMs,
       // Lazily warms the in-process module on first use; null when not installed (fail-open)
-      pxpipeTransform: chatSettings.pxpipeEnabled ? await getPxpipeTransform() : null,
+      pxpipeTransform: chatSettings.pxpipeEnabled && !request?.tokyardMeter?.vision ? await getPxpipeTransform() : null,
       onPxpipeEvent: appendPxpipeEvent,
       providerThinking,
       // Per-provider user overrides (custom headers / connect timeout) from settings

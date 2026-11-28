@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { beforeEach, afterEach, test, expect, vi } from "vitest";
 
-vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async model => ({ provider: model === "smart" ? "systemone" : "openai", model }), getComboModels: async model => model === "combo" ? ["openai/test"] : null }));
+vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async model => ({ provider: model === "smart" ? "systemone" : model.split("/")[0], model: model.split("/").slice(1).join("/") || model }), getComboModels: async model => model === "combo" ? ["openai/test"] : null }));
 vi.mock("@/sse/services/keyAccess.js", async () => ({
   extractClientApiKey: request => request.headers.get("authorization")?.slice(7),
   getKeyAccessContext: async () => null, enforceKeyAccess: async () => null,
@@ -274,6 +274,83 @@ test("invalid, multimodal, stateful and smart requests fail before dispatch", as
   }
   expect(dispatch).not.toHaveBeenCalled();
   expect(await w.getUserBudget(user.id)).toMatchObject({ consumed: 0, reserved: 0 });
+});
+
+const imageUrl = "data:image/png;base64,iVBORw0KGgo=";
+const imageBody = model => ({ model, messages: [{ role: "user", content: [{ type: "text", text: "Describe" }, { type: "image_url", image_url: { url: imageUrl } }] }] });
+
+test("usage-only allows registered non-OpenAI vision without inventing image tokens", async () => {
+  await w.saveProfile({ usageOnly: true, tokenLimit: 0 }, "standard");
+  const original = request(key.key, imageBody("gemini/gemini-2.5-flash"));
+  const raw = await original.clone().text();
+  const inputBound = Buffer.byteLength(raw) - Buffer.byteLength(JSON.stringify(imageUrl)) + 2048;
+  const response = await meter(original, async req => {
+    expect((await w.getUserBudget(user.id)).reserved).toBe(inputBound);
+    expect(req.tokyardMeter.vision).toEqual({ url: imageUrl, provider: "gemini", model: "gemini-2.5-flash" });
+    expect((await req.json()).messages[0].content[1].image_url.detail).toBe("low");
+    req.tokyardMeter.onDispatch();
+    req.tokyardMeter.onUsage({ prompt_tokens: 5000, completion_tokens: 10 });
+    return Response.json({});
+  });
+  expect(response.status).toBe(200);
+  expect(await w.getUserBudget(user.id)).toMatchObject({ consumed: 5010, reserved: 0 });
+});
+
+test.each(["fixed", "shared"])("%s rejects all image prompts before reservation", async quotaMode => {
+  await w.saveProfile({ quotaMode, sharedTokenLimit: 1000000 }, "standard");
+  const dispatch = vi.fn();
+  for (const model of ["openai/gpt-4o", "gemini/gemini-2.5-flash", "openai/gpt-4"]) {
+    expect((await meter(request(key.key, imageBody(model)), dispatch)).status).toBe(403);
+  }
+  expect(dispatch).not.toHaveBeenCalled();
+  expect((await w.getUserBudget(user.id)).reserved).toBe(0);
+});
+
+test("reservation rechecks Usage only after a profile change", async () => {
+  await w.saveProfile({ usageOnly: true }, "standard");
+  await w.saveProfile({ usageOnly: false }, "standard");
+  await expect(w.reserveWorkspaceTokens(key.id, 1, "openai/gpt-4o", true)).rejects.toMatchObject({ status: 403 });
+  expect((await w.getUserBudget(user.id)).reserved).toBe(0);
+});
+
+test("wire, decoded image and remaining text limits survive escaped URLs", async () => {
+  const dispatch = vi.fn(async () => Response.json({}));
+  await w.saveProfile({ usageOnly: true }, "standard");
+  const rawRequest = raw => new Request("http://localhost/v1/chat/completions", { method: "POST", headers: { authorization: `Bearer ${key.key}` }, body: raw });
+  const body = imageBody("openai/gpt-4o");
+  const [text, image] = body.messages[0].content;
+  const bytes = Buffer.alloc(4 * 1024 * 1024 + 1);
+  Buffer.from(imageUrl.split(",")[1], "base64").copy(bytes);
+  image.image_url.url = `data:image/png;base64,${bytes.subarray(0, -1).toString("base64")}`;
+  const escaped = () => JSON.stringify(body).replaceAll("/", "\\/");
+  expect((await meter(rawRequest(escaped()), dispatch)).status).toBe(200);
+  image.image_url.url = `data:image/png;base64,${bytes.toString("base64")}`;
+  expect((await meter(rawRequest(escaped()), dispatch)).status).toBe(413);
+  image.image_url.url = imageUrl;
+  text.text = "x".repeat(1024 * 1024);
+  expect((await meter(rawRequest(escaped()), dispatch)).status).toBe(413);
+  expect((await meter(rawRequest(" ".repeat(7 * 1024 * 1024) + escaped()), dispatch)).status).toBe(413);
+  expect(dispatch).toHaveBeenCalledOnce();
+});
+
+test("JSON-escaped image URLs reserve exactly the same as canonical URLs", async () => {
+  await w.saveProfile({ usageOnly: true }, "standard");
+  const base = JSON.stringify({ ...imageBody("openai/gpt-4o"), max_tokens: 1, messages: [{ role: "user", content: [{ type: "text", text: imageUrl }, { type: "image_url", image_url: { url: imageUrl } }] }] });
+  const rawUrl = JSON.stringify(imageUrl);
+  const escaped = rawUrl.replaceAll("/", "\\/").replace("data:", "\\u0064ata:");
+  const raw = base.slice(0, base.lastIndexOf(rawUrl)) + escaped + base.slice(base.lastIndexOf(rawUrl) + rawUrl.length);
+  const reserves = [];
+  for (const payload of [base, raw]) {
+    const req = new Request("http://localhost/v1/chat/completions", { method: "POST", headers: { authorization: `Bearer ${key.key}` }, body: payload });
+    const response = await meter(req, async metered => {
+      reserves.push((await w.getUserBudget(user.id)).reserved);
+      expect(metered.tokyardMeter.vision.url).toBe(imageUrl);
+      return Response.json({});
+    });
+    expect(response.status).toBe(200);
+  }
+  expect(reserves[0]).toBe(Buffer.byteLength(base) - Buffer.byteLength(rawUrl) + 2048 + 1);
+  expect(reserves[1]).toBe(reserves[0]);
 });
 
 test("persistent ledger unavailable refuses dispatch", async () => {
