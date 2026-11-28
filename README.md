@@ -85,7 +85,7 @@ Members can open **My workspace → Change password**, enter their current passw
 
 ### Send an image with a member key
 
-Use `/v1/chat/completions` and `openai/gpt-4o` with a first-party OpenAI connection. The member's profile must allow that model. Send **one inline PNG or JPEG per request**, including history. The decoded image must be at most 4 MiB, the remaining prompt at most 1 MiB, and the whole JSON body at most 7 MiB. Text-only requests keep their 1 MiB limit. Remote URLs, file IDs, tools and high-detail images aren't supported. Use a direct connection without provider overrides, outbound proxies or relays. Image requests bypass diagnostic body logging; the workspace usage ledger still records the request. Omit `detail` or set it to `low`; low detail is not intended for reading fine print.
+Use `/v1/chat/completions` with a direct vision model on a connected provider. The member's profile must allow that model. TokYard uses the selected route; it does not switch to GPT-4o or send the text alone when the route cannot handle the image. Send **one inline PNG or JPEG per request**, including history. The decoded image must be at most 4 MiB, the remaining prompt at most 1 MiB, and the whole JSON body at most 7 MiB. Text-only requests keep their 1 MiB limit. Remote URLs, file IDs, tools and high-detail images aren't supported. Use a direct connection without provider overrides, outbound proxies or relays. Image requests bypass diagnostic body logging; the workspace usage ledger still records the request. Omit `detail` or set it to `low`; low detail is not intended for reading fine print.
 
 Example using a local PNG (requires Node.js and curl; running this contacts your configured provider):
 
@@ -98,7 +98,7 @@ console.log(JSON.stringify({model:"openai/gpt-4o",max_tokens:100,messages:[{role
   -H "Authorization: Bearer $TOKYARD_API_KEY" -H 'Content-Type: application/json' --data-binary @-
 ```
 
-TokYard reserves text and output tokens as usual and adds [85 tokens for the low-detail image](https://developers.openai.com/api/docs/guides/images-vision), not one token per base64 byte. Final usage comes from OpenAI and appears under the member's existing key. `413` means a size limit was exceeded; a policy rejection means to check the route, model, attachment and profile access. An insufficient quota (`429`) is separate from either. Usage only profiles still record usage without imposing a token budget.
+**Usage only:** image requests do not need a pre-dispatch image-token estimate. Provider-reported usage settles to the member's ledger; missing usage stays held for review. **Fixed and Shared:** TokYard requires a verified image-token bound for the selected route, in addition to reserving text and output tokens. Direct OpenAI `gpt-4o` and `gpt-4.1` use 85 tokens per low-detail image; `gpt-4o-mini` uses 2,833 ([OpenAI vision guide](https://developers.openai.com/api/docs/guides/images-vision)). TokYard rejects routes without a verified bound rather than applying GPT-4o's rate to another model. `413` means the upload exceeded a size limit; `429` for insufficient allowance means the reservation did not fit.
 
 ## How allowances work
 

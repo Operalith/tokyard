@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Allow workspace members to send one inline, low-detail PNG or JPEG to direct OpenAI GPT-4o via Chat Completions. Existing keys, per-person usage tracking and quota policies apply; no schema migration.
+- Allow workspace members to send one inline, low-detail PNG or JPEG through Chat Completions to an allowed direct vision route. Usage only profiles track provider-reported tokens; Fixed and Shared profiles require a verified image-token bound before dispatch. No schema migration.
 
 ## 0.1.0-alpha.5 — 2026-11-28
 

@@ -3,7 +3,7 @@ import { getWorkspaceUser, getUserBudget, reserveWorkspaceTokens, settleWorkspac
 import { extractClientApiKey, getKeyAccessContext, enforceKeyAccess } from "@/sse/services/keyAccess.js";
 import { getModelInfo, getComboModels } from "@/sse/services/model.js";
 import { canonicalizeUsage } from "open-sse/utils/usageTracking.js";
-import { LOW_DETAIL_TOKENS, validateVision } from "./workspaceVision.js";
+import { validateVision } from "./workspaceVision.js";
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const INPUT_OVERHEAD_TOKENS = 2048;
@@ -49,7 +49,11 @@ export async function meterWorkspaceChat(request, dispatch) {
     const user = await getWorkspaceUser(key.userId);
     const raw = await readBounded(request);
     let body;
-    try { body = JSON.parse(raw); } catch { throw new WorkspaceError("Invalid JSON"); }
+    const urlSources = new WeakMap();
+    try { body = JSON.parse(raw, function (key, value, context) {
+      if (key === "url" && typeof value === "string" && context?.source) urlSources.set(this, context.source);
+      return value;
+    }); } catch { throw new WorkspaceError("Invalid JSON"); }
     if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.model !== "string" || !body.model || body.model.length > 256) throw new WorkspaceError("A valid model is required");
     const unsupported = hasUnsupportedContent(body) || body.audio || body.video || body.image || (body.modalities && (!Array.isArray(body.modalities) || body.modalities.some(m => m !== "text")));
     if (body.n !== undefined && body.n !== 1) throw new WorkspaceError("Metered requests require n = 1");
@@ -61,16 +65,15 @@ export async function meterWorkspaceChat(request, dispatch) {
     const path = new URL(request.url).pathname;
     let vision, inputBound;
     if (unsupported) {
-      const validated = validateVision(body, path, info);
+      const validated = validateVision(body, path, info, !user.usageOnly);
       if (hasUnsupportedContent(body, 0, validated.imagePart)) throw new WorkspaceError("Unsupported metered image request", 403);
-      // Count all non-image wire bytes, including JSON escaping, and the fixed low-detail image charge.
-      const encodedUrl = JSON.stringify(validated.url);
-      const urlOffset = raw.indexOf(encodedUrl);
-      if (urlOffset < 0 || raw.indexOf(encodedUrl, urlOffset + encodedUrl.length) >= 0) throw new WorkspaceError("Image URL must use canonical JSON framing", 403);
+      // Count non-image wire bytes; usage-only leaves unknown image tokens unestimated.
+      const encodedUrl = urlSources.get(validated.imagePart.image_url);
+      if (!encodedUrl) throw new WorkspaceError("Image URL source unavailable on this runtime", 403);
       const restBytes = Buffer.byteLength(raw) - Buffer.byteLength(encodedUrl);
       if (restBytes > MAX_BODY_BYTES) throw new WorkspaceError("Request text exceeds 1 MiB", 413);
-      inputBound = restBytes + INPUT_OVERHEAD_TOKENS + LOW_DETAIL_TOKENS;
-      vision = { url: validated.url, model: "gpt-4o", inputBound };
+      inputBound = restBytes + INPUT_OVERHEAD_TOKENS + (validated.imageTokens ?? 0);
+      vision = { url: validated.url, provider: info.provider, model: info.model, inputBound, imageTokens: validated.imageTokens, quota: !user.usageOnly };
     } else {
       if (Buffer.byteLength(raw) > MAX_BODY_BYTES) throw new WorkspaceError("Text request exceeds 1 MiB", 413);
       inputBound = Buffer.byteLength(raw) + INPUT_OVERHEAD_TOKENS;
