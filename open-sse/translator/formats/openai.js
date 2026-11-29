@@ -4,6 +4,33 @@ import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, VALID_OPENAI_CONTENT_TYPES, VALID_OPE
 // Re-export valid-type lists (moved to schema/blocks.js) to keep existing importers working.
 export { VALID_OPENAI_CONTENT_TYPES, VALID_OPENAI_MESSAGE_TYPES };
 
+// Chat Completions tool messages are text-only. Keep parallel replies together
+// and place their images in the following user turn, tagged with the call IDs.
+export function moveToolImagesToUserMessages(messages) {
+  const result = [];
+  let images = [];
+  for (const message of messages) {
+    if (message.role !== ROLE.TOOL && images.length) {
+      result.push({ role: ROLE.USER, content: images });
+      images = [];
+    }
+    const content = message.content;
+    if (message.role === ROLE.TOOL && Array.isArray(content) && content.some(part => part?.type === OPENAI_BLOCK.IMAGE_URL)) {
+      const text = [];
+      images.push({ type: OPENAI_BLOCK.TEXT, text: `[Image from tool result ${message.tool_call_id}]` });
+      for (const part of content) {
+        if (part?.type === OPENAI_BLOCK.IMAGE_URL) images.push(part);
+        else text.push(part?.text ?? JSON.stringify(part));
+      }
+      result.push({ ...message, content: text.join("") });
+    } else {
+      result.push(message);
+    }
+  }
+  if (images.length) result.push({ role: ROLE.USER, content: images });
+  return result;
+}
+
 // Filter messages to OpenAI standard format
 // Remove: thinking, redacted_thinking, signature, and other non-OpenAI blocks
 // opts.preserveCacheControl: keep cache_control on content blocks (e.g. for DashScope/alicode)
