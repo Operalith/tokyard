@@ -95,7 +95,7 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
   const requestStartTime = Date.now();
   const sourceFormat = sourceFormatOverride || detectFormat(body);
   const codexVision = vision && provider === "codex" &&
-    [FORMATS.OPENAI_RESPONSES, FORMATS.CLAUDE].includes(sourceFormat);
+    [FORMATS.OPENAI, FORMATS.OPENAI_RESPONSES, FORMATS.CLAUDE].includes(sourceFormat);
   if (vision && (vision.provider !== provider || vision.model !== model || !Array.isArray(vision.urls) || !vision.urls.length)) {
     return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision route mismatch");
   }
@@ -104,7 +104,7 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
     for (const url of vision.urls) expectedImages.set(url, (expectedImages.get(url) ?? 0) + 1);
     // ponytail: audit other specialized executors for payload logging and retries before enabling.
     if (getExecutor(provider).constructor !== DefaultExecutor && !codexVision) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision executor unavailable");
-    if (codexVision && sourceFormat === FORMATS.OPENAI_RESPONSES && outputTokenCap) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "The Codex connection does not accept an explicit output token limit");
+    if (codexVision && sourceFormat !== FORMATS.CLAUDE && outputTokenCap) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "The Codex connection does not accept an explicit output token limit");
     log = null;
     rtkEnabled = headroomEnabled = cavemanEnabled = ponytailEnabled = customPromptEnabled = pxpipeEnabled = false;
   }
@@ -219,7 +219,7 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
   // Native passthrough: CLI tool and provider are the same ecosystem
   // Skip all translation/normalization — only model and Bearer are swapped
   const clientTool = detectClientTool(clientRawRequest?.headers || {}, body);
-  const passthrough = isNativePassthrough(clientTool, provider);
+  const passthrough = isNativePassthrough(clientTool, provider) && (!vision || sourceFormat === targetFormat);
 
   // Expose raw client headers to translators/executors for session-id resolution
   if (credentials) credentials.rawHeaders = clientRawRequest?.headers || {};

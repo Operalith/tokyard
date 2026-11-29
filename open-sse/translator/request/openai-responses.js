@@ -6,6 +6,7 @@
  */
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
+import { moveToolImagesToUserMessages } from "../formats/openai.js";
 import {
   normalizeResponsesInput,
   clampResponsesCallId,
@@ -32,7 +33,6 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
 
   // Group items by conversation turn
   let currentAssistantMsg = null;
-  let pendingToolImages = [];
   let pendingReasoning = "";
   let pendingReasoningEncrypted = "";
   const additionalTools = [];
@@ -61,13 +61,8 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
     pendingReasoningEncrypted = "";
   };
 
-  // Chat Completions tool messages are text-only. Keep all parallel tool results
-  // contiguous, then carry their images in a user turn linked to the call IDs.
-  const flushToolImages = () => {
-    if (!pendingToolImages.length) return;
-    result.messages.push({ role: ROLE.USER, content: pendingToolImages });
-    pendingToolImages = [];
-  };
+  const isInlineImage = part => part?.type === RESPONSES_ITEM.INPUT_IMAGE &&
+    typeof part.image_url === "string" && part.image_url.startsWith("data:image/");
 
   for (const item of inputItems) {
     // Determine item type - Droid CLI sends role-based items without 'type' field
@@ -80,8 +75,6 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
         result.messages.push(currentAssistantMsg);
         currentAssistantMsg = null;
       }
-      flushToolImages();
-
       // Convert content: input_text → text, output_text → text, input_image → image_url
       const content = Array.isArray(item.content)
         ? item.content.map(c => {
@@ -104,7 +97,6 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
       result.messages.push(msg);
     }
     else if (itemType === RESPONSES_ITEM.FUNCTION_CALL || itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL) {
-      flushToolImages();
       // Start or append to assistant message with tool_calls
       if (!currentAssistantMsg) {
         currentAssistantMsg = {
@@ -135,24 +127,13 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
         result.messages.push(currentAssistantMsg);
         currentAssistantMsg = null;
       }
-      let output = item.output;
-      if (Array.isArray(output)) {
-        const images = [];
-        const rest = output.filter(part => {
-          if (part?.type !== RESPONSES_ITEM.INPUT_IMAGE || typeof part.image_url !== "string" || !part.image_url.startsWith("data:image/")) return true;
-          images.push({ type: OPENAI_BLOCK.IMAGE_URL, image_url: { url: part.image_url, detail: part.detail || "auto" } });
-          return false;
-        });
-        if (images.length) {
-          output = coerceResponsesOutput(rest);
-          pendingToolImages.push({ type: OPENAI_BLOCK.TEXT, text: `[Image from tool result ${item.call_id}]` }, ...images);
-        }
-      }
-      result.messages.push({
-        role: ROLE.TOOL,
-        tool_call_id: item.call_id,
-        content: typeof output === "string" ? output : JSON.stringify(output)
-      });
+      const output = item.output;
+      const content = Array.isArray(output) && output.some(isInlineImage)
+        ? output.map(part => isInlineImage(part)
+          ? { type: OPENAI_BLOCK.IMAGE_URL, image_url: { url: part.image_url, detail: part.detail || "auto" } }
+          : { type: OPENAI_BLOCK.TEXT, text: part?.text ?? JSON.stringify(part) })
+        : typeof output === "string" ? output : JSON.stringify(output);
+      result.messages.push({ role: ROLE.TOOL, tool_call_id: item.call_id, content });
     }
     else if (itemType === RESPONSES_ITEM.ADDITIONAL_TOOLS) {
       if (Array.isArray(item.tools)) additionalTools.push(...item.tools);
@@ -175,7 +156,7 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
   if (currentAssistantMsg) {
     result.messages.push(currentAssistantMsg);
   }
-  flushToolImages();
+  result.messages = moveToolImagesToUserMessages(result.messages);
 
   // Convert tools format.
   // Responses API supports "hosted" tools (e.g. { type: "request_user_input" }) that carry no

@@ -1,11 +1,15 @@
 import { IMAGE_SIGNATURES } from "open-sse/config/mediaConfig.js";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
 import { getModelsByProviderId } from "open-sse/config/providerModels.js";
+import { moveToolImagesToUserMessages } from "open-sse/translator/formats/openai.js";
 import { CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_ITEM, ROLE } from "open-sse/translator/schema/index.js";
 import { WorkspaceError } from "./workspace.js";
 
 const MAX_IMAGE_MIB = 50;
-const chatFields = ["model", "messages", "max_tokens", "max_completion_tokens", "stream", "stream_options", "n"];
+const chatFields = [
+  "model", "messages", "max_tokens", "max_completion_tokens", "stream", "stream_options", "n",
+  "tools", "tool_choice", "parallel_tool_calls",
+];
 const responsesFields = [
   "model", "input", "instructions", "tools", "tool_choice", "parallel_tool_calls",
   "reasoning", "store", "stream", "stream_options", "include", "service_tier",
@@ -56,16 +60,29 @@ function findChatImages(body, reject) {
   if (body.stream_options !== undefined && (!only(body.stream_options, ["include_usage"]) || typeof body.stream_options.include_usage !== "boolean")) reject();
   const images = [];
   for (const message of body.messages) {
-    if (!only(message, ["role", "content"]) || !messageRoles.includes(message.role)) reject();
+    const role = message?.role;
+    if (role === ROLE.TOOL) {
+      if (!only(message, ["role", "content", "tool_call_id"]) ||
+          typeof message.tool_call_id !== "string" || !message.tool_call_id.trim()) reject();
+    } else if (role === ROLE.ASSISTANT && message.tool_calls !== undefined) {
+      if (!only(message, ["role", "content", "tool_calls"]) || !Array.isArray(message.tool_calls) ||
+          message.tool_calls.some(call => call?.type !== OPENAI_BLOCK.FUNCTION || typeof call.id !== "string" ||
+            typeof call.function?.name !== "string" || typeof call.function?.arguments !== "string")) reject();
+      if (message.content == null) continue;
+    } else if (!messageRoles.includes(role) || !only(message, ["role", "content"])) {
+      reject();
+    }
     if (typeof message.content === "string") continue;
-    if (!Array.isArray(message.content) || message.role !== ROLE.USER) reject();
+    if (!Array.isArray(message.content)) reject();
     for (const part of message.content) {
       if (only(part, ["type", "text"]) && part.type === OPENAI_BLOCK.TEXT && typeof part.text === "string") continue;
-      if (!only(part, ["type", "image_url"]) || part.type !== OPENAI_BLOCK.IMAGE_URL || !only(part.image_url, ["url", "detail"]) || ![undefined, "low"].includes(part.image_url.detail) || typeof part.image_url.url !== "string") reject();
+      if ((role !== ROLE.USER && role !== ROLE.TOOL) || !only(part, ["type", "image_url"]) || part.type !== OPENAI_BLOCK.IMAGE_URL ||
+          !only(part.image_url, ["url", "detail"]) || ![undefined, "low"].includes(part.image_url.detail) || typeof part.image_url.url !== "string") reject();
       part.image_url.detail = "low";
       images.push({ url: part.image_url.url, imagePart: part, sourceOwner: part.image_url });
     }
   }
+  body.messages = moveToolImagesToUserMessages(body.messages);
   return images;
 }
 

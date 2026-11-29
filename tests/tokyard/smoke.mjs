@@ -103,21 +103,23 @@ try {
   const chatImages = JSON.parse(imagePrompt.body);
   const [png] = chatImages.messages[0].content;
   const jpegUrl = "data:image/jpeg;base64,/9j/";
-  chatImages.messages[0].content.push({ type: "image_url", image_url: { url: jpegUrl } });
-  const responsesImages = { model: "codex/gpt-6.2-sol", stream: true, store: false, input: [{
-    type: "message", role: "user", content: [
-      { type: "input_image", image_url: png.image_url.url },
-      { type: "input_image", image_url: jpegUrl },
-    ],
-  }] };
-  const messagesImages = { model: "cx/gpt-6.1-terra", max_tokens: 500, messages: [{
-    role: "user",
-    content: [
-      { type: "image", source: { type: "base64", media_type: "image/png", data: png.image_url.url.split(",")[1] } },
+  chatImages.messages.push(
+    { role: "assistant", tool_calls: [{ type: "function", id: "call_photo", function: { name: "get_screenshot", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "call_photo", content: [{ type: "image_url", image_url: { url: jpegUrl } }] },
+  );
+  const responsesImages = { model: "codex/gpt-6.2-sol", stream: true, store: false, input: [
+    { type: "message", role: "user", content: [{ type: "input_image", image_url: png.image_url.url }] },
+    { type: "function_call", call_id: "call_photo", name: "get_screenshot", arguments: "{}" },
+    { type: "function_call_output", call_id: "call_photo", output: [{ type: "input_image", image_url: jpegUrl }] },
+  ] };
+  const messagesImages = { model: "cx/gpt-6.1-terra", max_tokens: 500, messages: [
+    { role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: png.image_url.url.split(",")[1] } }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "toolu_photo", name: "get_screenshot", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_photo", content: [
       { type: "image", source: { type: "base64", media_type: "image/jpeg", data: jpegUrl.split(",")[1] } },
-    ],
-  }] };
-  // All three public rewrites admit multiple images and reach connection selection.
+    ] }] },
+  ] };
+  // All three public rewrites admit images in tool results and reach connection selection.
   for (const [route, body] of [["/v1/chat/completions", chatImages], ["/v1/responses", responsesImages], ["/v1/messages", messagesImages]]) {
     const prompt = json(body);
     if (route === "/v1/messages") prompt.headers["x-api-key"] = key.key;

@@ -372,26 +372,46 @@ test.each([true, false])("the Responses route sends all Codex images in one disp
   }
 });
 
-test.each(["codex", "openai"])("Responses sends images returned by Figma tools via %s", async provider => {
+test.each([
+  ["/v1/responses", "codex"],
+  ["/v1/responses", "openai"],
+  ["/v1/chat/completions", "codex"],
+  ["/v1/chat/completions", "openai"],
+])("%s sends images returned by Figma tools via %s", async (route, provider) => {
+  const isResponses = route === "/v1/responses";
   const isCodex = provider === "codex";
   const model = isCodex ? "codex/gpt-6.2-sol" : "openai/gpt-4o";
   await w.saveProfile({ usageOnly: true, allowedModels: [model] }, "standard");
   const { createProviderConnection } = await import("@/lib/localDb");
   await createProviderConnection({ provider, authType: isCodex ? "oauth" : "apikey", accessToken: "fixture", apiKey: "fixture", isActive: true });
-  const { POST } = await import("@/app/api/v1/responses/route.js");
+  const { POST } = isResponses
+    ? await import("@/app/api/v1/responses/route.js")
+    : await import("@/app/api/v1/chat/completions/route.js");
   const screenshot = { type: "input_image", image_url: jpegUrl, detail: "auto" };
   const output = [{ type: "input_text", text: "Figma screenshot" }, screenshot];
   const call = (call_id, name) => ({ type: "function_call", call_id, name, arguments: "{}" });
-  const raw = JSON.stringify({
-    model, stream: isCodex, store: false, input: [
-      { type: "message", role: "user", content: [{ type: "input_text", text: "Review the design" }] },
-      call("call_figma", "mcp__figma__get_screenshot"),
-      call("call_context", "mcp__figma__get_design_context"),
-      { type: "function_call_output", call_id: "call_figma", output },
-      { type: "function_call_output", call_id: "call_context", output: "Design context" },
+  const calls = [call("call_figma", "mcp__figma__get_screenshot"), call("call_context", "mcp__figma__get_design_context")];
+  const body = isResponses ? { store: false, input: [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "Review the design" }] },
+    ...calls,
+    { type: "function_call_output", call_id: "call_figma", output },
+    { type: "function_call_output", call_id: "call_context", output: "Design context" },
+  ] } : {
+    tools: calls.map(({ name }) => ({ type: "function", function: { name, parameters: { type: "object" } } })),
+    messages: [
+      { role: "user", content: "Review the design" },
+      { role: "assistant", content: null, tool_calls: calls.map(({ call_id, name }) => ({
+        id: call_id, type: "function", function: { name, arguments: "{}" },
+      })) },
+      { role: "tool", tool_call_id: "call_figma", content: [
+        { type: "text", text: "Figma screenshot" },
+        { type: "image_url", image_url: { url: jpegUrl } },
+      ] },
+      { role: "tool", tool_call_id: "call_context", content: "Design context" },
     ],
-  }).replaceAll("/", "\\/");
-  const req = new Request("http://localhost/v1/responses", {
+  };
+  const raw = JSON.stringify({ model, stream: isCodex, ...body }).replaceAll("/", "\\/");
+  const req = new Request(`http://localhost${route}`, {
     method: "POST",
     headers: { authorization: `Bearer ${key.key}`, "user-agent": "codex-tui/0.172.0", "content-type": "application/json" },
     body: raw,
@@ -409,21 +429,31 @@ test.each(["codex", "openai"])("Responses sends images returned by Figma tools v
   try {
     const response = await POST(req);
     expect(response.status, response.ok ? undefined : await response.clone().text()).toBe(200);
-    if (isCodex) expect(await response.text()).toContain('"type":"response.completed"');
-    else expect((await response.json()).object).toBe("response");
+    if (isCodex) {
+      expect(await response.text()).toContain(isResponses ? '"type":"response.completed"' : '"object":"chat.completion.chunk"');
+    } else {
+      const result = await response.json();
+      if (isResponses) expect(result.object).toBe("response");
+      else expect(result.choices[0].message.content).toBe("ok");
+    }
     expect(providerFetch).toHaveBeenCalledOnce();
     const [endpoint, options] = providerFetch.mock.calls[0];
     expect(options.singleAttempt).toBe(true);
     const sent = JSON.parse(options.body);
     if (isCodex) {
       expect(endpoint).toBe("https://chatgpt.com/backend-api/codex/responses");
-      expect(sent.input.find(item => item.type === "function_call_output" && item.call_id === "call_figma")?.output).toEqual(output);
+      const toolResult = sent.input.find(item => item.type === "function_call_output" && item.call_id === "call_figma");
+      expect(toolResult?.output).toEqual(isResponses ? output : "Figma screenshot");
+      if (!isResponses) {
+        const userImages = sent.input.filter(item => item.role === "user").flatMap(item => item.content).filter(part => part.type === "input_image");
+        expect(userImages).toEqual([{ ...screenshot, detail: "low" }]);
+      }
     } else {
       expect(endpoint).toBe("https://api.openai.com/v1/chat/completions");
       expect(sent.messages.map(message => message.role)).toEqual(["user", "assistant", "tool", "tool", "user"]);
       expect(sent.messages[2]).toMatchObject({ tool_call_id: "call_figma", content: "Figma screenshot" });
       expect(sent.messages[3]).toMatchObject({ tool_call_id: "call_context", content: "Design context" });
-      expect(sent.messages[4].content).toContainEqual({ type: "image_url", image_url: { url: jpegUrl, detail: "auto" } });
+      expect(sent.messages[4].content).toContainEqual({ type: "image_url", image_url: { url: jpegUrl, detail: isResponses ? "auto" : "low" } });
     }
     expect(await w.getUserBudget(user.id)).toMatchObject({ inputTokens: 120, outputTokens: 9, consumed: 129, reserved: 0 });
   } finally {
