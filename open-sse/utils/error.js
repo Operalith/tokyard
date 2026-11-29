@@ -50,19 +50,49 @@ export async function writeStreamError(writer, statusCode, message) {
   await writer.write(encoder.encode(`data: ${JSON.stringify(errorBody)}\n\n`));
 }
 
+export function getUpstreamError(envelope) {
+  return envelope?.error ?? envelope?.response?.error ?? (envelope?.type === "error" ? envelope : null);
+}
+
+async function readErrorText(response, maxBytes) {
+  if (!maxBytes) return response.text();
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "", bytes = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) return text + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > maxBytes) return "";
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 /**
  * Parse upstream provider error response
  * @param {Response} response - Fetch response from provider
  * @param {object} [executor] - Optional executor with parseError() override for provider-specific parsing
  * @returns {Promise<{statusCode: number, message: string, resetsAtMs?: number}>}
  */
-export async function parseUpstreamError(response, executor = null) {
+export async function parseUpstreamError(response, executor = null, onUpstreamError, maxBodyBytes) {
   let bodyText = "";
   try {
-    bodyText = await response.text();
+    bodyText = await readErrorText(response, maxBodyBytes);
   } catch {
     bodyText = "";
   }
+
+  const parseBody = () => {
+    try { return JSON.parse(bodyText); } catch { return null; }
+  };
+  const json = onUpstreamError ? parseBody() : null;
+  const upstreamError = getUpstreamError(json) ?? json ?? bodyText;
 
   // Let executor-specific parser extract provider-specific fields (e.g. codex resetsAtMs)
   if (executor && typeof executor.parseError === "function") {
@@ -70,18 +100,15 @@ export async function parseUpstreamError(response, executor = null) {
       const parsed = executor.parseError(response, bodyText);
       if (parsed && typeof parsed === "object") {
         const msg = parsed.message || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
+        onUpstreamError?.(upstreamError, response.status, response.headers, parsed.resetsAtMs);
         return { statusCode: parsed.status || response.status, message: msg, resetsAtMs: parsed.resetsAtMs };
       }
     } catch { /* fall through to default parsing */ }
   }
 
-  let message = "";
-  try {
-    const json = JSON.parse(bodyText);
-    message = json.error?.message || json.message || json.error || bodyText;
-  } catch {
-    message = bodyText;
-  }
+  onUpstreamError?.(upstreamError, response.status, response.headers);
+  const body = onUpstreamError ? json : parseBody();
+  const message = body?.error?.message || body?.message || body?.error || bodyText;
 
   const messageStr = typeof message === "string" ? message : JSON.stringify(message);
   const finalMessage = messageStr || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;

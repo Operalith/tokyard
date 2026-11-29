@@ -280,12 +280,11 @@ test("profile output caps above 32K are validated, ignored in usage-only and res
   expect((await w.getWorkspaceUser(user.id)).maxOutputTokens).toBe(131072);
 });
 
-test("usage-only keeps access and concurrency controls, and uncertain usage never blocks the token budget", async () => {
+test("usage-only skips profile concurrency and token limits while preserving access controls", async () => {
   await w.saveProfile({ usageOnly: true, maxConcurrent: 1 }, "standard");
   const held = await w.reserveWorkspaceTokens(key.id, 100, "openai/test");
-  await expect(w.reserveWorkspaceTokens(key.id, 100, "openai/test")).rejects.toThrow("Concurrent");
-  await w.markWorkspaceUncertain(held.id, "Missing provider usage");
   const next = await w.reserveWorkspaceTokens(key.id, 100, "openai/test");
+  await w.markWorkspaceUncertain(held.id, "Missing provider usage");
   await w.settleWorkspaceTokens(next.id, 30);
   expect(await w.getUserBudget(user.id)).toMatchObject({ consumed: 30, reserved: 100, remaining: null });
   await w.updateWorkspaceUser(user.id, { isActive: false });

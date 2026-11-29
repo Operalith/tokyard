@@ -32,6 +32,12 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     : (excludeConnectionIds ? new Set([excludeConnectionIds]) : new Set());
   const preferredConnectionId = options?.preferredConnectionId || null;
   const requestedModel = options?.requestedModel || model;
+  const workspaceRouting = options.workspaceRouting;
+  const workspaceUnavailable = () => {
+    const retryAfter = new Date(workspaceRouting.retryAt).toISOString();
+    return { allRateLimited: true, retryAfter, retryAfterHuman: formatRetryAfter(retryAfter),
+      lastError: "Upstream model capacity temporarily unavailable" };
+  };
   // Acquire mutex to prevent race conditions
   const currentMutex = selectionMutex;
   let resolveMutex;
@@ -45,6 +51,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
 
     // Inject a virtual connection for no-auth free providers (with optional proxy pool from settings)
     if (FREE_PROVIDERS[providerId]?.noAuth) {
+      if (workspaceRouting && !workspaceRouting.eligible([{ id: "noauth" }]).length) return workspaceUnavailable();
       const settings = await getSettings();
       const override = (settings.providerStrategies || {})[providerId] || {};
       const strategy = override.rotateStrategy || "none";
@@ -55,6 +62,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         pickedId = pickProxyPoolId(poolIds, strategy, providerId);
       }
       const resolvedProxy = await resolveConnectionProxyConfig({ proxyPoolId: pickedId || "" });
+      workspaceRouting?.selected("noauth");
       return {
         id: "noauth",
         connectionName: "Public",
@@ -84,7 +92,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     const antigravityQuotaCache = isAntigravity && model ? getAntigravityQuotaCache() : null;
 
     // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
-    const availableConnections = connections.filter(c => {
+    let availableConnections = connections.filter(c => {
       if (excludeSet.has(c.id)) return false;
       if (isModelLockActive(c, model)) return false;
       const enabled = c.providerSpecificData?.enabledModels;
@@ -140,6 +148,10 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       return null;
     }
 
+    if (workspaceRouting) {
+      availableConnections = workspaceRouting.eligible(availableConnections);
+      if (!availableConnections.length) return workspaceUnavailable();
+    }
     const settings = await getSettings();
     // Per-provider strategy overrides global setting
     const providerOverride = (settings.providerStrategies || {})[providerId] || {};
@@ -153,6 +165,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         log.info("AUTH", `${provider} | pinned to ${connection.id?.slice(0, 8)} (${connection.name || connection.email || "unnamed"})`);
       }
     }
+    connection ??= workspaceRouting?.prefer(availableConnections);
     if (connection) {
       // skip strategy
     } else if (strategy === "round-robin") {
@@ -200,6 +213,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     }
 
     const resolvedProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+    workspaceRouting?.selected(connection.id);
 
     return {
       authType: connection.authType,

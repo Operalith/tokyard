@@ -46,6 +46,7 @@ function hasUnsupportedContent(value, depth = 0, allowedImages = null) {
 export async function meterWorkspaceChat(request, dispatch) {
   const presented = extractClientApiKey(request);
   if (!presented?.startsWith("ty_")) return dispatch(request);
+  const startedAt = performance.now();
   let reservation, context;
   try {
     const key = await getApiKeyByKey(presented);
@@ -90,19 +91,22 @@ export async function meterWorkspaceChat(request, dispatch) {
     for (const field of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) {
       if (body[field] !== undefined && (!Number.isSafeInteger(body[field]) || body[field] < 1)) throw new WorkspaceError(`${field} must be a positive integer`);
     }
-    const budget = await getUserBudget(user.id);
     const requestedOutput = body.max_output_tokens ?? body.max_completion_tokens ?? body.max_tokens ?? user.maxOutputTokens;
-    const balances = [
-      ["monthly", user.tokenLimitOverride === null ? "profile" : "personal override", budget],
-      ["daily", user.dailyTokenLimitOverride === null ? "profile" : "personal override", budget.daily],
-      ...(budget.shared ? [["monthly", "shared profile pool", budget.shared], ["daily", "shared profile pool", budget.shared.daily]] : []),
-    ].filter(([, , balance]) => balance.remaining !== null);
-    const limitingBalance = balances.reduce((smallest, entry) => !smallest || entry[2].remaining <= smallest[2].remaining ? entry : smallest, null);
-    const remaining = limitingBalance?.[2].remaining ?? Infinity;
-    const output = user.usageOnly ? requestedOutput : Math.min(requestedOutput, user.maxOutputTokens, remaining - inputBound);
-    if (output !== null && output < 1) {
-      const [period, source, balance] = limitingBalance;
-      throw new WorkspaceError(`Insufficient ${period} token allowance for this request: ${balance.remaining} remaining (${balance.limit} ${source} limit, ${balance.consumed} used, ${balance.reserved} held); at least ${inputBound + 1} required. Reduce request history or increase the ${period} ${source} limit.`, 429);
+    let output = requestedOutput;
+    if (!user.usageOnly) {
+      const budget = await getUserBudget(user.id);
+      const balances = [
+        ["monthly", user.tokenLimitOverride === null ? "profile" : "personal override", budget],
+        ["daily", user.dailyTokenLimitOverride === null ? "profile" : "personal override", budget.daily],
+        ...(budget.shared ? [["monthly", "shared profile pool", budget.shared], ["daily", "shared profile pool", budget.shared.daily]] : []),
+      ].filter(([, , balance]) => balance.remaining !== null);
+      const limitingBalance = balances.reduce((smallest, entry) => !smallest || entry[2].remaining <= smallest[2].remaining ? entry : smallest, null);
+      const remaining = limitingBalance?.[2].remaining ?? Infinity;
+      output = Math.min(requestedOutput, user.maxOutputTokens, remaining - inputBound);
+      if (output !== null && output < 1) {
+        const [period, source, balance] = limitingBalance;
+        throw new WorkspaceError(`Insufficient ${period} token allowance for this request: ${balance.remaining} remaining (${balance.limit} ${source} limit, ${balance.consumed} used, ${balance.reserved} held); at least ${inputBound + 1} required. Reduce request history or increase the ${period} ${source} limit.`, 429);
+      }
     }
     const field = path.endsWith("/responses") || path.startsWith("/codex/") ? "max_output_tokens" : body.max_completion_tokens !== undefined ? "max_completion_tokens" : "max_tokens";
     if (output !== null) {
@@ -113,8 +117,8 @@ export async function meterWorkspaceChat(request, dispatch) {
     // With no client output limit, usage-only holds contain the input estimate only.
     reservation = await reserveWorkspaceTokens(key.id, inputBound + (output ?? 0), body.model, Boolean(vision));
     context = {
-      keyId: key.id, dispatches: 0, usage: null, breakdown: null, outputCap: output, ...(vision && { vision }),
-      onDispatch() { this.dispatches += 1; },
+      keyId: key.id, requestId: reservation.id, startedAt, dispatches: 0, usage: null, breakdown: null, outputCap: output, ...(vision && { vision }),
+      onDispatch() { this.dispatches += 1; this.routing?.dispatched(); },
       onUsage(usage) {
         if (usage?.estimated) return;
         if (!usage || ![usage.prompt_tokens ?? usage.input_tokens, usage.completion_tokens ?? usage.output_tokens].every(n => Number.isSafeInteger(n) && n >= 0)) return;
@@ -131,20 +135,24 @@ export async function meterWorkspaceChat(request, dispatch) {
     headers.delete("content-length");
     const metered = new Request(request.url, { method: request.method, headers, body: JSON.stringify(body), signal: request.signal });
     metered.tokyardMeter = context;
-    let finished = null;
+    let finished = null, status, streaming;
     const finish = (reason) => finished ||= (async () => {
+      context.routing?.finish({ status, streaming, complete: !reason });
       if (context.usage !== null && context.dispatches <= 1) await settleWorkspaceTokens(reservation.id, context.usage, "provider", null, null, context.breakdown);
       else if (context.dispatches === 0) await settleWorkspaceTokens(reservation.id, 0, "local");
       else await markWorkspaceUncertain(reservation.id, reason || "No reliable final usage; reservation remains held for reconciliation");
     })();
     const response = await dispatch(metered);
+    status = response.status;
+    streaming = response.headers.get("content-type")?.includes("text/event-stream") ?? false;
     const responseHeaders = new Headers(response.headers);
     responseHeaders.set("X-TokYard-Request-Id", reservation.id);
     responseHeaders.set("Cache-Control", "no-store");
     if (!response.body) { await finish(); return new Response(null, { status: response.status, headers: responseHeaders }); }
-    if (!response.headers.get("content-type")?.includes("text/event-stream")) {
+    if (!streaming) {
       const bytes = await new Response(response.body).arrayBuffer().catch(() => null);
-      await finish();
+      if (bytes) context.routing?.firstResponse();
+      await finish(bytes ? undefined : "Could not read provider response");
       if (!bytes) throw new Error("Could not read provider response");
       return new Response(bytes, { status: response.status, headers: responseHeaders });
     }
@@ -154,7 +162,7 @@ export async function meterWorkspaceChat(request, dispatch) {
         try {
           const { done, value } = await reader.read();
           if (done) { await finish(); controller.close(); }
-          else controller.enqueue(value);
+          else { context.routing?.firstResponse(); controller.enqueue(value); }
         } catch (error) {
           try { await finish("Stream failed before final usage was available"); } catch {}
           controller.error(error);
@@ -167,6 +175,7 @@ export async function meterWorkspaceChat(request, dispatch) {
     });
     return new Response(stream, { status: response.status, headers: responseHeaders });
   } catch (error) {
+    context?.routing?.finish({ status: 503, complete: false });
     if (reservation) {
       try {
         if (context?.dispatches === 0) await settleWorkspaceTokens(reservation.id, 0, "local");
