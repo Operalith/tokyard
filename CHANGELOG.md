@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-alpha.9 — 2026-11-29
+
+- Route Workspace chat and vision requests using account load, recent response timings, and session affinity.
+- Temporarily skip the affected account for a model after an explicit provider capacity or rate-limit error. Return `Retry-After` when all eligible accounts are cooling down.
+- Skip profile concurrency caps in Usage Only and continue tracking input and output usage.
+- Log dispatch and response timings for Workspace requests.
+
 ## 0.1.0-alpha.8 — 2026-11-29
 
 - Accept inline tool-result images, including MCP screenshots, on Responses and Chat Completions. Preserve tool history, workspace upload limits and usage tracking.
