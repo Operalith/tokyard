@@ -308,7 +308,8 @@ test("invalid, multimodal, stateful and smart requests fail before dispatch", as
 const imageUrl = "data:image/png;base64,iVBORw0KGgo=";
 const imageBody = model => ({ model, messages: [{ role: "user", content: [{ type: "text", text: "Describe" }, { type: "image_url", image_url: { url: imageUrl } }] }] });
 
-const responsesImage = { type: "input_image", image_url: imageUrl };
+const jpegUrl = "data:image/jpeg;base64,/9j/";
+const responsesImages = [imageUrl, jpegUrl, imageUrl].map(image_url => ({ type: "input_image", image_url }));
 const responsesVisionBody = () => ({
   model: "codex/gpt-6.2-sol",
   stream: true,
@@ -320,13 +321,14 @@ const responsesVisionBody = () => ({
   prompt_cache_key: "vision-test",
   input: [
     { type: "additional_tools", role: "developer", tools: [{ type: "function", name: "inspect", parameters: { type: "object" } }] },
-    { type: "message", role: "user", content: [{ type: "input_text", text: "Describe the image" }, { ...responsesImage }] },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "Compare the images" }, { ...responsesImages[0] }, { ...responsesImages[1] }] },
+    { type: "message", role: "user", content: [{ ...responsesImages[2] }] },
     { type: "function_call", name: "inspect", arguments: "{}", call_id: "call_1" },
     { type: "function_call_output", call_id: "call_1", output: "ready" },
   ],
 });
 
-test.each([true, false])("the Responses route sends a Codex image once and settles only complete usage (%s)", async (complete) => {
+test.each([true, false])("the Responses route sends all Codex images in one dispatch and settles only complete usage (%s)", async (complete) => {
   await w.saveProfile({ usageOnly: true, allowedModels: ["codex/gpt-6.2-sol"] }, "standard");
   const { createProviderConnection } = await import("@/lib/localDb");
   await createProviderConnection({ provider: "codex", authType: "oauth", accessToken: "fixture", isActive: true });
@@ -350,7 +352,7 @@ test.each([true, false])("the Responses route sends a Codex image once and settl
     expect(endpoint).toBe("https://chatgpt.com/backend-api/codex/responses");
     expect(options.singleAttempt).toBe(true);
     const sent = JSON.parse(options.body);
-    expect(sent.input.find(item => item.role === "user").content).toContainEqual(responsesImage);
+    expect(sent.input.filter(item => item.role === "user").flatMap(item => item.content).filter(part => part.type === "input_image")).toEqual(responsesImages);
     expect(sent.input[0].tools[0].name).toBe("inspect");
     expect(sent.store).toBe(false);
     const budget = await w.getUserBudget(user.id);
@@ -374,7 +376,7 @@ test("Responses image admission blocks URLs, extra attachments, stored state and
   }), dispatch);
   for (const alter of [
     body => { body.input[1].content[1].image_url = "https://example.com/image.png"; },
-    body => { body.input[1].content.push({ ...responsesImage }); },
+    body => { body.input[1].content.push({ type: "input_audio", input_audio: { data: "AA==" } }); },
     body => { body.input[1].content[1].file_id = "file-test"; },
     body => { body.previous_response_id = "resp_test"; },
     body => { body.store = true; },
@@ -398,7 +400,7 @@ test("usage-only allows registered non-OpenAI vision without inventing image tok
   const inputBound = Buffer.byteLength(raw) - Buffer.byteLength(JSON.stringify(imageUrl)) + 2048;
   const response = await meter(original, async req => {
     expect((await w.getUserBudget(user.id)).reserved).toBe(inputBound);
-    expect(req.tokyardMeter.vision).toEqual({ url: imageUrl, provider: "gemini", model: "gemini-2.5-flash" });
+    expect(req.tokyardMeter.vision).toEqual({ urls: [imageUrl], provider: "gemini", model: "gemini-2.5-flash" });
     expect((await req.json()).messages[0].content[1].image_url.detail).toBe("low");
     req.tokyardMeter.onDispatch();
     req.tokyardMeter.onUsage({ prompt_tokens: 5000, completion_tokens: 10 });
@@ -425,30 +427,42 @@ test("reservation rechecks Usage only after a profile change", async () => {
   expect((await w.getUserBudget(user.id)).reserved).toBe(0);
 });
 
-test("wire, decoded image and remaining text limits survive escaped URLs", async () => {
+test("decoded image sizes count all copies toward the 50 MiB limit", async () => {
+  const { validateVision } = await import("@/lib/workspaceVision.js");
+  const info = { provider: "openai", model: "gpt-4o" };
+  const body = imageBody("openai/gpt-4o");
+  const bytes = Buffer.alloc(25 * 1024 * 1024);
+  Buffer.from(imageUrl.split(",")[1], "base64").copy(bytes);
+  const url = `data:image/png;base64,${bytes.toString("base64")}`;
+  body.messages[0].content = [
+    { type: "image_url", image_url: { url } },
+    { type: "image_url", image_url: { url } },
+  ];
+  expect(validateVision(body, "/v1/chat/completions", info)).toHaveLength(2);
+  body.messages[0].content.push({ type: "image_url", image_url: { url: imageUrl } });
+  expect(() => validateVision(body, "/v1/chat/completions", info)).toThrow("Images exceed 50 MiB combined");
+});
+
+test("wire and remaining text limits survive escaped image URLs", async () => {
   const dispatch = vi.fn(async () => Response.json({}));
   await w.saveProfile({ usageOnly: true }, "standard");
-  const rawRequest = raw => new Request("http://localhost/v1/chat/completions", { method: "POST", headers: { authorization: `Bearer ${key.key}` }, body: raw });
+  const rawRequest = (raw, headers = {}) => new Request("http://localhost/v1/chat/completions", {
+    method: "POST", headers: { authorization: `Bearer ${key.key}`, ...headers }, body: raw,
+  });
   const body = imageBody("openai/gpt-4o");
-  const [text, image] = body.messages[0].content;
-  const bytes = Buffer.alloc(4 * 1024 * 1024 + 1);
-  Buffer.from(imageUrl.split(",")[1], "base64").copy(bytes);
-  image.image_url.url = `data:image/png;base64,${bytes.subarray(0, -1).toString("base64")}`;
+  const [text] = body.messages[0].content;
+  body.messages[0].content.push({ type: "image_url", image_url: { url: jpegUrl } });
   const escaped = () => JSON.stringify(body).replaceAll("/", "\\/");
-  expect((await meter(rawRequest(escaped()), dispatch)).status).toBe(200);
-  image.image_url.url = `data:image/png;base64,${bytes.toString("base64")}`;
-  expect((await meter(rawRequest(escaped()), dispatch)).status).toBe(413);
-  image.image_url.url = imageUrl;
   text.text = "x".repeat(2 * 1024 * 1024);
   expect((await meter(rawRequest(escaped()), dispatch)).status).toBe(200);
   text.text = "x".repeat(50 * 1024 * 1024);
   const textTooLarge = await meter(rawRequest(escaped()), dispatch);
   expect(textTooLarge.status).toBe(413);
   expect((await textTooLarge.json()).error.message).toBe("Text request exceeds 50 MiB");
-  const bodyTooLarge = await meter(rawRequest(" ".repeat(58 * 1024 * 1024) + escaped()), dispatch);
+  const bodyTooLarge = await meter(rawRequest("", { "content-length": String(100 * 1024 * 1024 + 1) }), dispatch);
   expect(bodyTooLarge.status).toBe(413);
-  expect((await bodyTooLarge.json()).error.message).toBe("Request exceeds 58 MiB");
-  expect(dispatch).toHaveBeenCalledTimes(2);
+  expect((await bodyTooLarge.json()).error.message).toBe("Request exceeds 100 MiB");
+  expect(dispatch).toHaveBeenCalledOnce();
 });
 
 test("JSON-escaped image URLs reserve exactly the same as canonical URLs", async () => {
@@ -462,7 +476,7 @@ test("JSON-escaped image URLs reserve exactly the same as canonical URLs", async
     const req = new Request("http://localhost/v1/chat/completions", { method: "POST", headers: { authorization: `Bearer ${key.key}` }, body: payload });
     const response = await meter(req, async metered => {
       reserves.push((await w.getUserBudget(user.id)).reserved);
-      expect(metered.tokyardMeter.vision.url).toBe(imageUrl);
+      expect(metered.tokyardMeter.vision.urls).toEqual([imageUrl]);
       return Response.json({});
     });
     expect(response.status).toBe(200);

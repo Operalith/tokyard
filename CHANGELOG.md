@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.7 — 2026-11-29
 
-- Raise the workspace text request limit from 1 MiB to 50 MiB across profile modes and allow total JSON bodies up to 58 MiB for Usage only image prompts. The decoded image limit remains 4 MiB.
+- Raise the workspace text request limit from 1 MiB to 50 MiB across profile modes.
+- Allow multiple inline PNG and JPEG images in Usage only Chat Completions and Responses requests, including Codex history. Cap decoded images at 50 MiB combined and the full JSON body at 100 MiB.
 
 ## 0.1.0-alpha.6 — 2026-11-28
 

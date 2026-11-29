@@ -2,6 +2,7 @@ import { detectFormat, getTargetFormat, resolveTransport } from "../services/pro
 import { translateRequest } from "../translator/index.js";
 import { applyThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { FORMATS } from "../translator/formats.js";
+import { CLAUDE_BLOCK, OPENAI_BLOCK, RESPONSES_ITEM } from "../translator/schema/index.js";
 import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
 import { capOutputTokens } from "../translator/formats/maxTokens.js";
 import { createStreamController } from "../utils/streamHandler.js";
@@ -63,14 +64,30 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-function visionImageCount(value, url, match = /^data:([^;]+);base64,(.+)$/.exec(url)) {
-  if (!value || typeof value !== "object") return 0;
-  if (!match) return 0;
-  if (value.image_url?.url === url || value.image_url === url || (value.type === "input_image" && value.image_url === url)) return 1;
-  if (value.type === "image" && value.source?.type === "base64" && value.source.media_type === match[1] && value.source.data === match[2]) return 1;
-  const inline = value.inlineData || value.inline_data;
-  if (inline?.data === match[2] && (inline.mimeType || inline.mime_type) === match[1]) return 1;
-  return Object.values(value).reduce((sum, item) => sum + visionImageCount(item, url, match), 0);
+function visionImagesMatch(body, expectedImages) {
+  const remaining = new Map(expectedImages);
+  function visit(value) {
+    if (!value || typeof value !== "object") return true;
+    let url;
+    if (value.type === OPENAI_BLOCK.IMAGE_URL || value.type === RESPONSES_ITEM.INPUT_IMAGE) {
+      url = value.image_url?.url ?? value.image_url;
+    } else if (value.type === CLAUDE_BLOCK.IMAGE) {
+      const source = value.source;
+      if (source?.type !== "base64") return false;
+      url = `data:${source.media_type};base64,${source.data}`;
+    } else {
+      const inline = value.inlineData ?? value.inline_data;
+      const mime = inline?.mimeType ?? inline?.mime_type;
+      if (typeof mime !== "string" || typeof inline?.data !== "string") return Object.values(value).every(visit);
+      url = `data:${mime};base64,${inline.data}`;
+    }
+    const count = remaining.get(url);
+    if (!count) return false;
+    if (count === 1) remaining.delete(url);
+    else remaining.set(url, count - 1);
+    return true;
+  }
+  return visit(body) && remaining.size === 0;
 }
 
 export async function handleChatCore({ body, modelInfo, credentials, vision, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, onUsage, onDispatch, outputTokenCap, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
@@ -78,10 +95,12 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
   const requestStartTime = Date.now();
   const sourceFormat = sourceFormatOverride || detectFormat(body);
   const nativeVision = vision && provider === "codex" && sourceFormat === FORMATS.OPENAI_RESPONSES;
-  if (vision && (vision.provider !== provider || vision.model !== model || typeof vision.url !== "string")) {
+  if (vision && (vision.provider !== provider || vision.model !== model || !Array.isArray(vision.urls) || !vision.urls.length)) {
     return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision route mismatch");
   }
+  const expectedImages = vision ? new Map() : null;
   if (vision) {
+    for (const url of vision.urls) expectedImages.set(url, (expectedImages.get(url) ?? 0) + 1);
     // ponytail: audit other specialized executors for payload logging and retries before enabling.
     if (getExecutor(provider).constructor !== DefaultExecutor && !nativeVision) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision executor unavailable");
     if (nativeVision && outputTokenCap) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "The Codex connection does not accept an explicit output token limit");
@@ -167,7 +186,7 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
   const providerRequiresStreaming = PROVIDERS[provider]?.forceStream === true;
   let stream = providerRequiresStreaming || (vision ? clientRequestedStreaming : body.stream !== false);
 
-  if (vision && visionImageCount(body, vision.url) !== 1) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision image missing");
+  if (vision && !visionImagesMatch(body, expectedImages)) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision image missing");
 
   // Image generation models require non-streaming (Google v1internal:generateContent)
   const modelType = getModelType(alias, model);
@@ -358,7 +377,7 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
   // system/tools/messages, and a stale anchor costs a full prefix rewrite.
   if (passthrough && clientTool === "claude") anchorClaudeCache(translatedBody);
 
-  if (vision && visionImageCount(translatedBody, vision.url) !== 1) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision image was stripped");
+  if (vision && !visionImagesMatch(translatedBody, expectedImages)) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision image was stripped");
   const executor = getExecutor(provider);
   trackPendingRequest(model, provider, connectionId, true);
   appendRequestLog({ model, provider, connectionId, status: "PENDING" }).catch(() => { });
@@ -416,7 +435,7 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
   const validateOutbound = vision ? (url, outbound) => {
     if (proxyOptions.connectionProxyEnabled || proxyOptions.vercelRelayUrl || proxyOptions.proxyPoolId || proxyOptions.strictProxy || ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"].some(name => process.env[name])) return false;
     if (nativeVision && url !== PROVIDERS[provider].baseUrl) return false;
-    return !providerOverrides && visionImageCount(outbound, vision.url) === 1;
+    return !providerOverrides && visionImagesMatch(outbound, expectedImages);
   } : null;
 
   // Execute request

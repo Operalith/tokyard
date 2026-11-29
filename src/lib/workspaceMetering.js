@@ -7,7 +7,7 @@ import { isResponsesVisionPath, validateVision } from "./workspaceVision.js";
 
 const MIB = 1024 * 1024;
 const MAX_TEXT_MIB = 50;
-const MAX_VISION_BODY_MIB = 58;
+const MAX_VISION_BODY_MIB = 100;
 const INPUT_OVERHEAD_TOKENS = 2048;
 const UNSUPPORTED_CONTENT = new Set(["image_url", "input_image", "image", "input_audio", "audio", "video", "document", "file", "input_file"]);
 
@@ -35,11 +35,11 @@ async function readBounded(request, usageOnly) {
   catch { throw new WorkspaceError("Invalid UTF-8"); }
 }
 
-function hasUnsupportedContent(value, depth = 0, allowedImage = null) {
-  if (!value || typeof value !== "object" || value === allowedImage) return false;
+function hasUnsupportedContent(value, depth = 0, allowedImages = null) {
+  if (!value || typeof value !== "object" || allowedImages?.has(value)) return false;
   if (depth > 32) throw new WorkspaceError("Request nesting exceeds 32 levels");
   if (UNSUPPORTED_CONTENT.has(value.type)) return true;
-  return Object.values(value).some(v => typeof v === "object" && hasUnsupportedContent(v, depth + 1, allowedImage));
+  return Object.values(value).some(v => typeof v === "object" && hasUnsupportedContent(v, depth + 1, allowedImages));
 }
 
 export async function meterWorkspaceChat(request, dispatch) {
@@ -70,13 +70,15 @@ export async function meterWorkspaceChat(request, dispatch) {
     if (!info?.provider || info.provider === "systemone" || await getComboModels(body.model)) throw new WorkspaceError("Use a direct text model with metered keys; combo and smart routing are not yet supported", 403);
     let vision, textBytes = Buffer.byteLength(raw);
     if (unsupported) {
-      const validated = validateVision(body, path, info);
-      if (hasUnsupportedContent(body, 0, validated.imagePart)) throw new WorkspaceError("Unsupported metered image request", 403);
+      const images = validateVision(body, path, info);
+      if (hasUnsupportedContent(body, 0, new Set(images.map(image => image.imagePart)))) throw new WorkspaceError("Unsupported metered image request", 403);
       // Count non-image wire bytes; usage-only leaves unknown image tokens unestimated.
-      const encodedUrl = urlSources.get(validated.urlOwner);
-      if (!encodedUrl) throw new WorkspaceError("Image URL source unavailable on this runtime", 403);
-      textBytes -= Buffer.byteLength(encodedUrl);
-      vision = { url: validated.url, provider: info.provider, model: info.model };
+      for (const { urlOwner } of images) {
+        const encodedUrl = urlSources.get(urlOwner);
+        if (!encodedUrl) throw new WorkspaceError("Image URL source unavailable on this runtime", 403);
+        textBytes -= Buffer.byteLength(encodedUrl);
+      }
+      vision = { urls: images.map(image => image.url), provider: info.provider, model: info.model };
     }
     if (textBytes > MAX_TEXT_MIB * MIB) throw new WorkspaceError(`Text request exceeds ${MAX_TEXT_MIB} MiB`, 413);
     const inputBound = textBytes + INPUT_OVERHEAD_TOKENS;

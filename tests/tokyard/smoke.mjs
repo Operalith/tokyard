@@ -101,7 +101,10 @@ try {
   assert.match((await imageDenied.json()).error.message, /text requests only/i);
   await call("/api/workspace/profiles/standard", json({ usageOnly: true, allowedModels: ["codex/gpt-6.2-sol"] }, owner, "PATCH"));
   const responseImage = json({ model: "codex/gpt-6.2-sol", stream: true, store: false, input: [{
-    type: "message", role: "user", content: [{ type: "input_image", image_url: JSON.parse(imagePrompt.body).messages[0].content[0].image_url.url }],
+    type: "message", role: "user", content: [
+      { type: "input_image", image_url: JSON.parse(imagePrompt.body).messages[0].content[0].image_url.url },
+      { type: "input_image", image_url: "data:image/jpeg;base64,/9j/" },
+    ],
   }] });
   responseImage.headers.authorization = `Bearer ${key.key}`;
   // The request reaches connection selection through the public Responses rewrite.
