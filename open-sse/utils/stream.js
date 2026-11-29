@@ -1,12 +1,14 @@
 import { translateResponse, initState } from "../translator/index.js";
 import { FORMATS } from "../translator/formats.js";
 import { PROVIDERS } from "../config/providers.js";
+import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { liftReasoningAliases } from "../translator/concerns/reasoning.js";
 import { trackPendingRequest, appendRequestLog } from "@/lib/usageDb.js";
 import { extractUsage, mergeUsage, hasValidUsage, estimateUsage, logUsage, addBufferToUsage, filterUsageForFormat, COLORS } from "./usageTracking.js";
-import { parseSSELine, hasValuableContent, fixInvalidId, formatSSE, ensureStreamToolCallIds } from "./streamHelpers.js";
+import { parseSSELine, hasValuableContent, fixInvalidId, formatSSE, ensureStreamToolCallIds, buildStreamErrorBytes } from "./streamHelpers.js";
 import { restoreToolNames } from "./opencodeFingerprint.js";
 import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure } from "./responsesStreamHelpers.js";
+import { getUpstreamError } from "./error.js";
 import { dbg, isDebugEnabled } from "./debugLog.js";
 
 import { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
@@ -58,6 +60,7 @@ export function createSSEStream(options = {}) {
     body = null,
     onStreamComplete = null,
     onUsage = null,
+    onUpstreamError = null,
     apiKey = null,
     credentials = null
   } = options;
@@ -81,6 +84,25 @@ export function createSSEStream(options = {}) {
         (parsed.response?.usage && isOpenAIResponsesTerminalEvent(null, parsed))) providerFinished = true;
   };
 
+
+  let capacityForwarded = false;
+  const observeUpstream = (parsed, controller) => {
+    observeUsage(parsed);
+    const error = onUpstreamError && getUpstreamError(parsed);
+    if (!error || !onUpstreamError(error) || mode === STREAM_MODE.PASSTHROUGH ||
+        sourceFormat === targetFormat) return false;
+    if (!capacityForwarded) {
+      const message = "Upstream model capacity temporarily unavailable";
+      if (sourceFormat === FORMATS.OPENAI_RESPONSES) {
+        const frame = formatSSE({ event: "error", data: { type: "error", code: "model_at_capacity", message } }, sourceFormat);
+        controller.enqueue(sharedEncoder.encode(frame));
+      } else {
+        controller.enqueue(buildStreamErrorBytes(HTTP_STATUS.SERVICE_UNAVAILABLE, message, sourceFormat));
+      }
+      capacityForwarded = true;
+    }
+    return true;
+  };
 
   // Tool-call ids already sent to the client, keyed by the tool-call index.
   // A late fragment that opens a NEW index without an id must not reach the
@@ -204,7 +226,7 @@ export function createSSEStream(options = {}) {
           if (trimmed.startsWith("data:") && trimmed.slice(5).trim() !== "[DONE]") {
             try {
               let parsed = JSON.parse(trimmed.slice(5).trim());
-              observeUsage(parsed);
+              observeUpstream(parsed, controller);
 
               const idFixed = fixInvalidId(parsed);
 
@@ -342,7 +364,7 @@ export function createSSEStream(options = {}) {
 
         const parsed = parseSSELine(trimmed, targetFormat);
         if (!parsed) continue;
-        observeUsage(parsed);
+        if (observeUpstream(parsed, controller)) continue;
 
         // Responses API same-format passthrough: preserve event framing + track terminal state
         const isOpenAIResponsesStream = targetFormat === FORMATS.OPENAI_RESPONSES;
@@ -507,6 +529,7 @@ export function createSSEStream(options = {}) {
           const tail = buffer.trim();
           const tailIsDone = tail.startsWith("data:") && tail.slice(5).trim() === "[DONE]";
           if (!tailIsDone && buffer) {
+            if (onUpstreamError) observeUpstream(parseSSELine(tail, targetFormat), controller);
             let output = buffer;
             if (buffer.startsWith("data:") && !buffer.startsWith("data: ")) {
               output = "data: " + buffer.slice(5);
@@ -540,9 +563,9 @@ export function createSSEStream(options = {}) {
           // which must not be translated. An Ollama chunk also carries done:true,
           // but it is the real final chunk — it holds finish_reason and the token
           // counts — so it has to go through.
-          observeUsage(parsed);
+          const errorForwarded = observeUpstream(parsed, controller);
           const isDoneSentinel = parsed?.done && targetFormat !== FORMATS.OLLAMA;
-          if (parsed && !isDoneSentinel) {
+          if (parsed && !isDoneSentinel && !errorForwarded) {
             // Same accumulation the transform loop does, so finalizeStream() can
             // log a tail chunk's tokens instead of falling back to null.
             const extracted = extractUsage(parsed);
@@ -568,7 +591,7 @@ export function createSSEStream(options = {}) {
           }
         }
 
-        const flushed = translateResponse(targetFormat, sourceFormat, null, state);
+        const flushed = capacityForwarded ? null : translateResponse(targetFormat, sourceFormat, null, state);
 
         if (flushed?._openaiIntermediate) {
           for (const item of flushed._openaiIntermediate) {
@@ -612,7 +635,7 @@ export function createSSEStream(options = {}) {
   });
 }
 
-export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null, onUsage = null) {
+export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null, onUsage = null, onUpstreamError = null) {
   return createSSEStream({
     mode: STREAM_MODE.TRANSLATE,
     targetFormat,
@@ -626,12 +649,13 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
     body,
     onStreamComplete,
     onUsage,
+    onUpstreamError,
     apiKey,
     credentials
   });
 }
 
-export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, onUsage = null) {
+export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, onUsage = null, onUpstreamError = null) {
   return createSSEStream({
     mode: STREAM_MODE.PASSTHROUGH,
     provider,
@@ -642,6 +666,7 @@ export function createPassthroughStreamWithLogger(provider = null, reqLogger = n
     body,
     onStreamComplete,
     onUsage,
+    onUpstreamError,
     apiKey
   });
 }

@@ -13,6 +13,7 @@ import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModel
 import { PROVIDERS } from "../config/providers.js";
 import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
 import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
+import { MAX_VISION_ERROR_BYTES } from "../config/errorConfig.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
@@ -90,7 +91,7 @@ function visionImagesMatch(body, expectedImages) {
   return visit(body) && remaining.size === 0;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, vision, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, onUsage, onDispatch, outputTokenCap, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
+export async function handleChatCore({ body, modelInfo, credentials, vision, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, onUsage, onDispatch, onUpstreamError, outputTokenCap, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   const sourceFormat = sourceFormatOverride || detectFormat(body);
@@ -552,10 +553,11 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
   if (!providerResponse.ok) {
     trackPendingRequest(model, provider, connectionId, false, true);
     if (vision) {
-      await providerResponse.body?.cancel().catch(() => {});
-      return createErrorResult(providerResponse.status, "Metered vision upstream request failed");
+      if (onUpstreamError) await parseUpstreamError(providerResponse, executor, onUpstreamError, MAX_VISION_ERROR_BYTES);
+      else await providerResponse.body?.cancel().catch(() => {});
+      return createErrorResult(providerResponse.status, "Metered vision upstream request failed", undefined, upstreamResponseHeaders(providerResponse.headers));
     }
-    const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor);
+    const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor, onUpstreamError);
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
     if (!vision) saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
@@ -577,7 +579,8 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
     return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
   }
 
-  const sharedCtx = { privateVision: !!vision, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, onUsage, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log };
+  const observeError = onUpstreamError && (error => onUpstreamError(error, providerResponse.status, providerResponse.headers));
+  const sharedCtx = { onUpstreamError: observeError, privateVision: !!vision, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, onUsage, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
 
@@ -591,7 +594,8 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
   }
 
   // A provider flagged for streaming can still return JSON for a non-streaming image request.
-  if (!stream || (vision && !clientRequestedStreaming)) {
+  const workspaceUpstreamJson = onUpstreamError && providerResponse.headers.get("content-type")?.includes("application/json");
+  if (!stream || workspaceUpstreamJson || (vision && !clientRequestedStreaming)) {
     const result = await handleNonStreamingResponse({ ...sharedCtx, stream: false, providerResponse, sourceFormat, targetFormat: providerResponseFormat, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });
     streamController.handleComplete();
     return result;

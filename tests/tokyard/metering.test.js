@@ -12,7 +12,7 @@ vi.mock("@/lib/usageDb.js", async importOriginal => ({
 
 vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async model => ({ provider: model === "smart" ? "systemone" : model.split("/")[0], model: model.split("/").slice(1).join("/") || model }), getComboModels: async model => model === "combo" ? ["openai/test"] : null }));
 vi.mock("@/sse/services/keyAccess.js", async importOriginal => ({
-  extractClientApiKey: (await importOriginal()).extractClientApiKey,
+  ...(await importOriginal()),
   getKeyAccessContext: async () => null, enforceKeyAccess: async () => null,
 }));
 let dir, w, db, key, user, meter;
@@ -705,4 +705,154 @@ test("persistent ledger unavailable refuses dispatch", async () => {
   expect((await meter(request(key.key), dispatch)).status).toBe(503);
   expect(dispatch).not.toHaveBeenCalled();
   db.driver = real;
+});
+
+test.each([
+  { provider: "openai", model: "gpt-4o", path: "/v1/chat/completions", kind: "HTTP 429" },
+  { provider: "anthropic", model: "claude-opus-4-20250514", path: "/v1/messages", kind: "SSE overload" },
+  { provider: "gemini", model: "gemini-2.5-flash", path: "/v1/chat/completions", kind: "JSON capacity" },
+  { provider: "openai", model: "gpt-4o", path: "/v1/responses", kind: "translated SSE capacity" },
+  { provider: "codex", model: "gpt-6.2-sol", path: "/v1/responses", kind: "vision Responses capacity" },
+])("$path $kind isolates capacity from Usage-only accounting and other models", async ({ provider, model, path, kind }) => {
+  await w.saveProfile({ usageOnly: true, maxConcurrent: 1, maxOutputTokens: 1, tokenLimit: 0, dailyTokenLimit: 0 }, "standard");
+  // An already running request must not consume a Usage-only concurrency slot.
+  await w.reserveWorkspaceTokens(key.id, 100, model);
+  const { createProviderConnection } = await import("@/lib/localDb");
+  const vision = kind === "vision Responses capacity";
+  for (const token of ["account-a", "account-b"]) {
+    await createProviderConnection({
+      provider, name: token, authType: vision ? "oauth" : "apikey",
+      apiKey: token, accessToken: token, isActive: true,
+    });
+  }
+  const { POST } = path.endsWith("/responses") ? await import("@/app/api/v1/responses/route.js")
+    : path.endsWith("/messages") ? await import("@/app/api/v1/messages/route.js")
+      : await import("@/app/api/v1/chat/completions/route.js");
+  const sse = (...events) => new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+    headers: { "content-type": "text/event-stream", "retry-after": "60" },
+  });
+  const fail = () => provider === "gemini"
+    ? Response.json({ error: { status: "RESOURCE_EXHAUSTED" } }, { headers: { "retry-after": "60" } })
+    : kind === "HTTP 429"
+    ? Response.json({ error: { type: "rate_limit_error" } }, { status: 429, headers: { "retry-after": "60" } })
+    : kind === "SSE overload"
+      ? sse({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } })
+      : vision
+        ? sse({ type: "response.failed", response: { status: "failed", error: { code: "model_at_capacity" } } })
+        : sse({ error: { code: "model_at_capacity", message: "At capacity" } });
+  const usage = { input_tokens: 20, output_tokens: 40, total_tokens: 60 };
+  const success = () => provider === "gemini"
+    ? Response.json({
+        candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+        usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 40, totalTokenCount: 60 },
+      })
+    : provider === "anthropic"
+    ? sse(
+        { type: "message_start", message: { id: "msg_fixture", type: "message", role: "assistant", content: [], usage: { input_tokens: 20, output_tokens: 0 } } },
+        { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 40 } },
+        { type: "message_stop" },
+      )
+    : vision
+      ? sse({ type: "response.completed", response: { id: "resp_fixture", output: [], status: "completed", usage } })
+      : kind === "translated SSE capacity"
+        ? sse({ id: "chatcmpl-fixture", choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 20, completion_tokens: 40 } })
+        : Response.json({ choices: [{ message: { content: "ok" } }], usage: { prompt_tokens: 20, completion_tokens: 40 } });
+  const submit = (name = model) => POST(new Request(`http://localhost${path}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${key.key}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      ...(vision ? responsesVisionBody() : {
+        stream: kind !== "HTTP 429",
+        ...(path.endsWith("/responses") ? { input: "Hello" } : { messages: [{ role: "user", content: "Hello" }] }),
+      }),
+      model: `${provider}/${name}`,
+    }),
+  }));
+  const account = index => {
+    const headers = new Headers(providerFetch.mock.calls[index][1].headers);
+    return headers.get("x-api-key") || headers.get("x-goog-api-key") || headers.get("authorization")?.replace(/^Bearer /i, "")
+      || new URL(providerFetch.mock.calls[index][0]).searchParams.get("key");
+  };
+  providerFetch.mockReset();
+  for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) vi.stubEnv(name, "");
+  try {
+    providerFetch.mockImplementationOnce(async () => fail());
+    const failed = await submit();
+    const expectedStatus = kind === "HTTP 429" ? 429 : kind === "JSON capacity" ? 503 : 200;
+    expect(failed.status, failed.status >= 400 ? await failed.clone().text() : undefined).toBe(expectedStatus);
+    const failureText = await failed.text();
+    if (kind === "translated SSE capacity") expect(failureText).toContain('"code":"model_at_capacity"');
+    expect(providerFetch).toHaveBeenCalledOnce();
+    const first = account(0);
+    expect(first).toMatch(/^account-[ab]$/);
+    expect((await w.listWorkspaceRequests(user.id)).find(row => row.id === failed.headers.get("x-tokyard-request-id")).status).toBe("uncertain");
+
+    providerFetch.mockImplementationOnce(async () => success());
+    const next = await submit();
+    expect(next.status, next.ok ? undefined : await next.clone().text()).toBe(200);
+    await next.text();
+    expect(providerFetch).toHaveBeenCalledTimes(2);
+    expect(account(1)).toBe(first === "account-a" ? "account-b" : "account-a");
+    expect(await w.getUserBudget(user.id)).toMatchObject({ consumed: 60, inputTokens: 20, outputTokens: 40, remaining: null });
+
+    if (!vision) {
+      providerFetch.mockImplementationOnce(async () => success());
+      await (await submit("another-model")).text();
+      expect(account(2)).toBe(first);
+    }
+    providerFetch.mockImplementationOnce(async () => fail());
+    await (await submit()).text();
+    const attempts = providerFetch.mock.calls.length;
+    const unavailable = await submit();
+    expect(unavailable.status).toBe(503);
+    expect(Number(unavailable.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect((await unavailable.json()).error.message).toContain("Upstream model capacity");
+    expect(providerFetch).toHaveBeenCalledTimes(attempts);
+    expect(await w.getUserBudget(user.id)).toMatchObject({ consumed: vision ? 60 : 120, remaining: null });
+  } finally {
+    vi.unstubAllEnvs();
+    providerFetch.mockReset();
+  }
+});
+
+test("routing uses load and fresh latency while preserving healthy session affinity", async () => {
+  const { createWorkspaceRouting } = await import("@/sse/services/workspaceRouting.js");
+  const clock = vi.spyOn(performance, "now");
+  const a = { id: "a" }, b = { id: "b" };
+  const accounts = [a, b];
+  const route = (session, keyId = "key", model = "model") => createWorkspaceRouting({
+    provider: "openai", model, request: { headers: new Headers({ "session_id": session }) },
+    meter: { keyId, startedAt: 0, usage: 60, dispatches: 1 }, body: { stream: true },
+  });
+  const complete = { status: 200, streaming: true, complete: true };
+  const record = (router, account, latency) => {
+    clock.mockReturnValue(0);
+    router.selected(account.id);
+    router.dispatched();
+    clock.mockReturnValue(latency);
+    router.firstResponse();
+    router.finish(complete);
+  };
+  try {
+    const active = route("active");
+    active.selected(a.id);
+    expect(route("new").prefer(accounts)).toBe(b);
+    active.finish({ ...complete, complete: false });
+    expect(route("new").prefer(accounts)).toBeNull();
+
+    record(route("sticky"), a, 100);
+    record(route("other"), b, 85);
+    expect(route("sticky").prefer(accounts)).toBe(a);
+    expect(route("sticky", "another-key").prefer(accounts)).toBe(b);
+    expect(route("sticky", "key", "another-model").prefer(accounts)).toBeNull();
+
+    const blocked = route("sticky");
+    blocked.selected(a.id);
+    expect(blocked.onUpstreamError({ type: "invalid_request_error", message: "text mentions capacity" }, 400)).toBe(false);
+    expect(blocked.onUpstreamError({ code: "model_at_capacity" }, 503, new Headers({ "retry-after": "90" }))).toBe(true);
+    blocked.finish({ ...complete, status: 503 });
+    expect(route("sticky").eligible(accounts)).toEqual([b]);
+    expect(route("sticky", "key", "another-model").eligible(accounts)).toEqual(accounts);
+    expect(route("sticky").eligible(accounts, Date.now() + 91000)).toEqual(accounts);
+  } finally { clock.mockRestore(); }
 });

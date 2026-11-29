@@ -245,8 +245,10 @@ export async function reserveWorkspaceTokens(keyId, tokens, model, requiresUsage
     if (!user?.isActive) fail("User access is disabled", 403);
     if (requiresUsageOnly && !user.usageOnly) fail("Image prompts require a Usage only profile", 403);
     // ponytail: one server instance; use a shared transactional DB before adding replicas.
-    const pending = db.get("SELECT COUNT(*) AS n FROM workspaceRequests WHERE userId = ? AND status = 'reserved'", [key.userId]).n;
-    if (pending >= user.maxConcurrent) fail("Concurrent request limit reached", 429);
+    if (!user.usageOnly) {
+      const pending = db.get("SELECT COUNT(*) AS n FROM workspaceRequests WHERE userId = ? AND status = 'reserved'", [key.userId]).n;
+      if (pending >= user.maxConcurrent) fail("Concurrent request limit reached", 429);
+    }
     if (!user.usageOnly && user.dailyTokenLimit !== null) {
       const daily = dailyUsage(db, key.userId, now.slice(0, 10));
       if (daily.consumed + daily.reserved + tokens > user.dailyTokenLimit) fail("Daily token allowance exhausted or insufficient for this request", 429);

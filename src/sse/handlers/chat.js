@@ -29,6 +29,7 @@ import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 import { meterWorkspaceChat } from "@/lib/workspaceMetering.js";
+import { createWorkspaceRouting } from "../services/workspaceRouting.js";
 
 /**
  * Handle chat completion request
@@ -297,8 +298,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let lastStatus = null;
   let lastHeaders = null;
 
+  const meter = request?.tokyardMeter;
+  const workspaceRouting = meter && (meter.routing = createWorkspaceRouting({ meter, provider, model, request, body }));
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+      requestedModel: requestedModel || model, ...(workspaceRouting && { workspaceRouting }),
+    });
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -344,7 +349,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       apiKey: request?.tokyardMeter?.keyId || apiKey,
       onUsage: request?.tokyardMeter ? (usage) => request.tokyardMeter.onUsage(usage) : undefined,
       onDispatch: request?.tokyardMeter ? () => request.tokyardMeter.onDispatch() : undefined,
-      outputTokenCap: request?.tokyardMeter?.outputCap,
+      onUpstreamError: workspaceRouting?.onUpstreamError,
+      outputTokenCap: meter?.outputCap,
       ccFilterNaming: !!chatSettings.ccFilterNaming,
       rtkEnabled: !!chatSettings.rtkEnabled,
       headroomEnabled: !!chatSettings.headroomEnabled,

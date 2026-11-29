@@ -134,11 +134,17 @@ This is admission control with conservative reservations, **not an external prov
 
 ### Usage only
 
-In **Profiles → New profile / Edit profile → Quota mode**, choose **Usage only · track without token budgets**, then assign people to that profile in **People & quotas**. Their daily/monthly input tokens, output tokens, total tokens and request history remain visible, aggregated across their API keys. Personal overrides and shared pool limits do not stop requests in this mode; the dashboard displays **No cap**. TokYard does not apply the saved profile output cap in this mode: an explicit client output limit is preserved, and an omitted limit is left to the model/provider defaults. Model allowlists, concurrency limits, authentication and paused/revoked access still apply. Model/provider output and context limits still apply.
+In **Profiles → New profile / Edit profile → Quota mode**, choose **Usage only · track without token budgets**, then assign people to that profile in **People & quotas**. Their daily/monthly input tokens, output tokens, total tokens and request history remain visible, aggregated across their API keys. Personal overrides and shared pool limits do not stop requests in this mode; the dashboard displays **No cap**. TokYard does not apply the saved profile output cap in this mode: an explicit client output limit is preserved, and an omitted limit is left to the model/provider defaults. Usage only also skips the saved profile concurrency cap. Model allowlists, authentication and paused/revoked access still apply. Model/provider output and context limits still apply.
 
 Fixed and Shared profiles accept output caps above 32,768 tokens; this does not increase a model/provider’s actual capacity.
 
-Switching an existing profile to Usage only preserves its saved limits (including its output cap), earlier consumption and pending/unknown requests. Switching back to Fixed or Shared resumes limits against the same recorded usage. Missing provider usage stays held for review and is never presented as a verified total. When a Usage-only request omits its output limit, its hold contains the conservative input estimate only; unknown output still needs owner reconciliation from provider logs, especially before resuming token budgets. Usage-only is opt-in; existing profiles retain their limits after an upgrade.
+Switching an existing profile to Usage only preserves its saved limits (including its output cap), earlier consumption and pending/unknown requests. Switching back to Fixed or Shared resumes limits against the same recorded usage. Missing provider usage stays held for review and is never presented as a verified total. When a Usage-only request omits its output limit, its hold contains the conservative input estimate only; unknown output still needs owner reconciliation from provider logs, especially before resuming token budgets. Usage-only is opt-in. Fixed and Shared profiles continue to enforce their saved limits.
+
+### Workspace chat routing
+
+For direct chat and vision requests, TokYard prefers less busy eligible accounts and uses recent response timings to choose between them. A healthy account can stay associated with a client session to preserve provider-side caching. When an upstream account reports a capacity or rate-limit error, TokYard temporarily skips that account for the affected model. The next client request can use another eligible account. If all eligible accounts are cooling down, the response includes `Retry-After`. Usage Only, Fixed and Shared use the same routing rules.
+
+`WORKSPACE_ROUTING` logs include time before dispatch, time from dispatch to first returned stream chunk or complete JSON response, and total request time. Routing hints reset on process restart.
 
 ### Running alongside 9router
 
