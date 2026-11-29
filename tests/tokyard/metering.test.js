@@ -372,6 +372,66 @@ test.each([true, false])("the Responses route sends all Codex images in one disp
   }
 });
 
+test.each(["codex", "openai"])("Responses sends images returned by Figma tools via %s", async provider => {
+  const isCodex = provider === "codex";
+  const model = isCodex ? "codex/gpt-6.2-sol" : "openai/gpt-4o";
+  await w.saveProfile({ usageOnly: true, allowedModels: [model] }, "standard");
+  const { createProviderConnection } = await import("@/lib/localDb");
+  await createProviderConnection({ provider, authType: isCodex ? "oauth" : "apikey", accessToken: "fixture", apiKey: "fixture", isActive: true });
+  const { POST } = await import("@/app/api/v1/responses/route.js");
+  const screenshot = { type: "input_image", image_url: jpegUrl, detail: "auto" };
+  const output = [{ type: "input_text", text: "Figma screenshot" }, screenshot];
+  const call = (call_id, name) => ({ type: "function_call", call_id, name, arguments: "{}" });
+  const raw = JSON.stringify({
+    model, stream: isCodex, store: false, input: [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "Review the design" }] },
+      call("call_figma", "mcp__figma__get_screenshot"),
+      call("call_context", "mcp__figma__get_design_context"),
+      { type: "function_call_output", call_id: "call_figma", output },
+      { type: "function_call_output", call_id: "call_context", output: "Design context" },
+    ],
+  }).replaceAll("/", "\\/");
+  const req = new Request("http://localhost/v1/responses", {
+    method: "POST",
+    headers: { authorization: `Bearer ${key.key}`, "user-agent": "codex-tui/0.172.0", "content-type": "application/json" },
+    body: raw,
+  });
+  const usage = { input_tokens: 120, output_tokens: 9, total_tokens: 129 };
+  const completed = { type: "response.completed", response: { id: "resp_fixture", status: "completed", output: [], usage } };
+  for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) vi.stubEnv(name, "");
+  providerFetch.mockImplementationOnce(async () => {
+    const encodedImageBytes = Buffer.byteLength(JSON.stringify(jpegUrl).replaceAll("/", "\\/"));
+    expect((await w.getUserBudget(user.id)).reserved).toBe(Buffer.byteLength(raw) - encodedImageBytes + 2048);
+    return isCodex
+      ? new Response(`event: response.completed\ndata: ${JSON.stringify(completed)}\n\n`, { headers: { "content-type": "text/event-stream" } })
+      : Response.json({ choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage });
+  });
+  try {
+    const response = await POST(req);
+    expect(response.status, response.ok ? undefined : await response.clone().text()).toBe(200);
+    if (isCodex) expect(await response.text()).toContain('"type":"response.completed"');
+    else expect((await response.json()).object).toBe("response");
+    expect(providerFetch).toHaveBeenCalledOnce();
+    const [endpoint, options] = providerFetch.mock.calls[0];
+    expect(options.singleAttempt).toBe(true);
+    const sent = JSON.parse(options.body);
+    if (isCodex) {
+      expect(endpoint).toBe("https://chatgpt.com/backend-api/codex/responses");
+      expect(sent.input.find(item => item.type === "function_call_output" && item.call_id === "call_figma")?.output).toEqual(output);
+    } else {
+      expect(endpoint).toBe("https://api.openai.com/v1/chat/completions");
+      expect(sent.messages.map(message => message.role)).toEqual(["user", "assistant", "tool", "tool", "user"]);
+      expect(sent.messages[2]).toMatchObject({ tool_call_id: "call_figma", content: "Figma screenshot" });
+      expect(sent.messages[3]).toMatchObject({ tool_call_id: "call_context", content: "Design context" });
+      expect(sent.messages[4].content).toContainEqual({ type: "image_url", image_url: { url: jpegUrl, detail: "auto" } });
+    }
+    expect(await w.getUserBudget(user.id)).toMatchObject({ inputTokens: 120, outputTokens: 9, consumed: 129, reserved: 0 });
+  } finally {
+    vi.unstubAllEnvs();
+    providerFetch.mockReset();
+  }
+});
+
 const claudeImage = (media_type, data) => ({ type: "image", source: { type: "base64", media_type, data } });
 const messagesVisionBody = model => ({
   model,
@@ -497,6 +557,10 @@ test("Responses image admission blocks URLs, extra attachments, stored state and
     body => { body.input[1].content[1].image_url = "https://example.com/image.png"; },
     body => { body.input[1].content.push({ type: "input_audio", input_audio: { data: "AA==" } }); },
     body => { body.input[1].content[1].file_id = "file-test"; },
+    body => { body.input.at(-1).output = [{ type: "input_image", image_url: "https://example.com/figma.png" }]; },
+    body => { body.input.at(-1).output = [{ type: "input_image", file_id: "file-test" }]; },
+    body => { body.input.at(-1).output = [{ type: "input_file", file_id: "file-test" }]; },
+    body => { body.input.at(-1).output = [responsesImages[0]]; delete body.input.at(-1).call_id; },
     body => { body.previous_response_id = "resp_test"; },
     body => { body.store = true; },
     body => { body.input[0].tools.push({ type: "web_search" }); },

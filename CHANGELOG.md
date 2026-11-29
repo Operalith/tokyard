@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Accept inline images returned by Codex tools, including MCP screenshots, on Responses. Preserve tool history, workspace upload limits and usage tracking.
+
 - Add multi-image prompts on Anthropic Messages for Claude Code and other Messages clients, including inline images from local tool results and translation to vision-capable Codex models. Apply the existing workspace size limits and usage tracking.
 
 ## 0.1.0-alpha.7 — 2026-11-29

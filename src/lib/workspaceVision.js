@@ -21,9 +21,9 @@ const claudeHistoryTypes = new Set([
   CLAUDE_BLOCK.THINKING, CLAUDE_BLOCK.REDACTED_THINKING,
 ]);
 const messageRoles = [ROLE.SYSTEM, ROLE.DEVELOPER, ROLE.USER, ROLE.ASSISTANT];
+const toolOutputTypes = new Set([RESPONSES_ITEM.FUNCTION_CALL_OUTPUT, RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT]);
 const historyTypes = new Set([
-  RESPONSES_ITEM.FUNCTION_CALL, RESPONSES_ITEM.FUNCTION_CALL_OUTPUT,
-  RESPONSES_ITEM.CUSTOM_TOOL_CALL, RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT, RESPONSES_ITEM.REASONING,
+  RESPONSES_ITEM.FUNCTION_CALL, RESPONSES_ITEM.CUSTOM_TOOL_CALL, RESPONSES_ITEM.REASONING,
 ]);
 const only = (object, keys) => object && typeof object === "object" && !Array.isArray(object) && Object.keys(object).every(key => keys.includes(key));
 
@@ -74,6 +74,11 @@ function findResponsesImages(body, reject) {
   if (body.tools != null) validateClientTools(body.tools, reject);
   body.store = false;
   const images = [];
+  function addImage(part) {
+    if (!only(part, ["type", "image_url", "detail"]) || part.type !== RESPONSES_ITEM.INPUT_IMAGE ||
+        typeof part.image_url !== "string" || ![undefined, "low", "auto", "high", "original"].includes(part.detail)) reject();
+    images.push({ url: part.image_url, imagePart: part, sourceOwner: part });
+  }
   for (const item of body.input) {
     if (item?.type === RESPONSES_ITEM.ADDITIONAL_TOOLS) {
       if (item.role !== ROLE.DEVELOPER) reject();
@@ -85,16 +90,24 @@ function findResponsesImages(body, reject) {
       if (item.type === "tool_search_output") validateClientTools(item.tools, reject);
       continue;
     }
+    if (toolOutputTypes.has(item?.type)) {
+      if (Array.isArray(item.output)) {
+        for (const part of item.output) {
+          if (part?.type !== RESPONSES_ITEM.INPUT_IMAGE) continue;
+          if (typeof item.call_id !== "string" || !item.call_id.trim()) reject();
+          addImage(part);
+        }
+      }
+      continue;
+    }
     if (historyTypes.has(item?.type)) continue;
     if (!item || (item.type !== undefined && item.type !== RESPONSES_ITEM.MESSAGE) || !messageRoles.includes(item.role)) reject();
     if (typeof item.content === "string") continue;
     if (!Array.isArray(item.content)) reject();
     for (const part of item.content) {
       if ([RESPONSES_ITEM.INPUT_TEXT, RESPONSES_ITEM.OUTPUT_TEXT].includes(part?.type) && typeof part.text === "string") continue;
-      if (item.role !== ROLE.USER || !only(part, ["type", "image_url", "detail"]) ||
-        part.type !== RESPONSES_ITEM.INPUT_IMAGE || typeof part.image_url !== "string" ||
-        ![undefined, "low", "auto", "high", "original"].includes(part.detail)) reject();
-      images.push({ url: part.image_url, imagePart: part, sourceOwner: part });
+      if (item.role !== ROLE.USER) reject();
+      addImage(part);
     }
   }
   return images;
