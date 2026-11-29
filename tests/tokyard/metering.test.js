@@ -5,6 +5,10 @@ import { beforeEach, afterEach, test, expect, vi } from "vitest";
 
 const providerFetch = vi.hoisted(() => vi.fn());
 vi.mock("open-sse/utils/proxyFetch.js", async importOriginal => ({ ...(await importOriginal()), proxyAwareFetch: providerFetch }));
+vi.mock("@/lib/usageDb.js", async importOriginal => ({
+  ...(await importOriginal()),
+  saveRequestUsage: vi.fn(async () => {}),
+}));
 
 vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async model => ({ provider: model === "smart" ? "systemone" : model.split("/")[0], model: model.split("/").slice(1).join("/") || model }), getComboModels: async model => model === "combo" ? ["openai/test"] : null }));
 vi.mock("@/sse/services/keyAccess.js", async importOriginal => ({
@@ -386,6 +390,10 @@ test.each([
   ["anthropic", "claude-sonnet-4-20250514", "https://api.anthropic.com/v1/messages", true],
   ["codex", "gpt-6.1-terra", "https://chatgpt.com/backend-api/codex/responses", false],
   ["codex", "gpt-6.1-terra", "https://chatgpt.com/backend-api/codex/responses", true],
+  ["codex", "gpt-6.2-sol[1m]", "https://chatgpt.com/backend-api/codex/responses", true],
+  ["anthropic", "claude-opus-4-20250514", "https://api.anthropic.com/v1/messages", false],
+  ["openai", "gpt-4o", "https://api.openai.com/v1/chat/completions", false],
+  ["gemini", "gemini-2.5-flash", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent", false],
 ])("Messages dispatches multiple images via %s/%s (%s, stream=%s)", async (provider, model, url, stream) => {
   const isCodex = provider === "codex";
   const requestedModel = `${provider}/${model}`;
@@ -404,6 +412,14 @@ test.each([
   providerFetch.mockImplementationOnce(async () => {
     const imageBytes = Buffer.byteLength(JSON.stringify("iVBORw0KGgo=")) + Buffer.byteLength(JSON.stringify("/9j/").replaceAll("/", "\\/"));
     expect((await w.getUserBudget(user.id)).reserved).toBe(Buffer.byteLength(raw) - imageBytes + 2048 + 500);
+    if (provider === "openai") return Response.json({
+      choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 120, completion_tokens: 9, total_tokens: 129 },
+    });
+    if (provider === "gemini") return Response.json({
+      candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+      usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 9, totalTokenCount: 129 },
+    });
     if (!isCodex && !stream) return Response.json(anthropic);
     const events = isCodex ? [upstream] : [
       { type: "message_start", message: { ...anthropic, content: [], stop_reason: null, usage: { input_tokens: 120, output_tokens: 0 } } },
@@ -432,6 +448,12 @@ test.each([
     if (isCodex) {
       expect(sent.input.flatMap(item => Array.isArray(item.content) ? item.content : []).filter(part => part.type === "input_image").map(part => part.image_url)).toEqual([imageUrl, jpegUrl]);
       expect(sent.max_output_tokens).toBeUndefined();
+    } else if (provider === "openai") {
+      const parts = sent.messages.flatMap(item => Array.isArray(item.content) ? item.content : []);
+      expect(parts.filter(part => part.type === "image_url").map(part => part.image_url.url)).toEqual([imageUrl, jpegUrl]);
+    } else if (provider === "gemini") {
+      const inlineImages = sent.contents.flatMap(item => item.parts).flatMap(part => part.inlineData ? [part.inlineData] : []);
+      expect(inlineImages).toEqual([{ mime_type: "image/png", data: "iVBORw0KGgo=" }, { mime_type: "image/jpeg", data: "/9j/" }]);
     } else {
       expect(sent.messages[0].content).toContainEqual(claudeImage("image/png", "iVBORw0KGgo="));
       expect(sent.messages[2].content[0].content).toContainEqual(claudeImage("image/jpeg", "/9j/"));
@@ -444,7 +466,7 @@ test.each([
   }
 });
 
-test("Messages vision rejects remote and file images, hosted tools, and quota profiles", async () => {
+test("Messages vision rejects unsupported models, remote and file images, hosted tools, and quota profiles", async () => {
   await w.saveProfile({ usageOnly: true }, "standard");
   const model = "anthropic/claude-sonnet-4-20250514";
   const dispatch = vi.fn();
@@ -453,6 +475,7 @@ test("Messages vision rejects remote and file images, hosted tools, and quota pr
     body => { body.messages[0].content[0].source = { type: "url", url: "https://example.com/image.png" }; },
     body => { body.messages[0].content[0].source = { type: "file", file_id: "file_test" }; },
     body => { body.tools.push({ type: "web_search_20250305", name: "web_search" }); },
+    body => { body.model = "deepseek/deepseek-v4-flash"; },
   ]) {
     const body = messagesVisionBody(model);
     alter(body);

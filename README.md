@@ -89,7 +89,7 @@ Only members assigned a **Usage only** profile can send image prompts. Use an al
 
 - **Chat Completions** (`/v1/chat/completions`): use a provider with the standard executor. Omit `detail` or set it to `low`. Image prompts on this endpoint do not accept tools.
 - **Codex** (`/v1/responses`): keep `wire_api = "responses"`, `supports_websockets = false` and `web_search = "disabled"`. Attach local images to the prompt. This route accepts inline `input_image` parts, supports direct Codex connections and compatible vision models on the standard executor, and passes through the client's image detail when specified. It accepts client-side tool declarations and explicit conversation history. A native Codex connection uses its provider's output limit.
-- **Claude Code** (`/v1/messages`): attach local images in Anthropic's base64 image format. Image blocks are supported in user messages and local tool results. Use a direct vision-capable Anthropic connection or a supported translated connection such as Codex. Codex applies its provider output limit to translated Messages requests.
+- **Claude Code** (`/v1/messages`): attach local images in Anthropic's base64 image format. Image blocks are supported in user messages and local tool results. Use a supported direct connection with an allowed vision model. TokYard translates Messages when the provider uses a different format. Codex applies its provider output limit to translated Messages requests.
 
 Example using a local PNG (requires Node.js and curl; running this contacts your configured provider):
 

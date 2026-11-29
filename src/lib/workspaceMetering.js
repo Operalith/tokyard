@@ -3,6 +3,7 @@ import { getWorkspaceUser, getUserBudget, reserveWorkspaceTokens, settleWorkspac
 import { extractClientApiKey, getKeyAccessContext, enforceKeyAccess } from "@/sse/services/keyAccess.js";
 import { getModelInfo, getComboModels } from "@/sse/services/model.js";
 import { canonicalizeUsage } from "open-sse/utils/usageTracking.js";
+import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { isClaudeVisionPath, isResponsesVisionPath, validateVision } from "./workspaceVision.js";
 
 const MIB = 1024 * 1024;
@@ -67,8 +68,9 @@ export async function meterWorkspaceChat(request, dispatch) {
     if (!hasVisionToolValidation && body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.some(t => !t || typeof t !== "object" || (t.type && t.type !== "function") || (!t.type && typeof t.name !== "string")))) throw new WorkspaceError("Only function tools are supported for metered keys", 403);
     if (body.stream !== undefined && typeof body.stream !== "boolean") throw new WorkspaceError("stream must be a boolean");
     if (body.previous_response_id || body.conversation || body.background) throw new WorkspaceError("Metered requests require explicit text history and synchronous execution", 403);
-    const info = await getModelInfo(body.model);
-    if (!info?.provider || info.provider === "systemone" || await getComboModels(body.model)) throw new WorkspaceError("Use a direct text model with metered keys; combo and smart routing are not yet supported", 403);
+    const { model } = stripModelContextMarker(body.model);
+    const info = await getModelInfo(model);
+    if (!info?.provider || info.provider === "systemone" || await getComboModels(model)) throw new WorkspaceError("Use a direct text model with metered keys; combo and smart routing are not yet supported", 403);
     let vision, textBytes = Buffer.byteLength(raw);
     if (unsupported) {
       const images = validateVision(body, path, info);
