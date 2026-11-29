@@ -94,7 +94,8 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   const sourceFormat = sourceFormatOverride || detectFormat(body);
-  const nativeVision = vision && provider === "codex" && sourceFormat === FORMATS.OPENAI_RESPONSES;
+  const codexVision = vision && provider === "codex" &&
+    [FORMATS.OPENAI_RESPONSES, FORMATS.CLAUDE].includes(sourceFormat);
   if (vision && (vision.provider !== provider || vision.model !== model || !Array.isArray(vision.urls) || !vision.urls.length)) {
     return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision route mismatch");
   }
@@ -102,8 +103,8 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
   if (vision) {
     for (const url of vision.urls) expectedImages.set(url, (expectedImages.get(url) ?? 0) + 1);
     // ponytail: audit other specialized executors for payload logging and retries before enabling.
-    if (getExecutor(provider).constructor !== DefaultExecutor && !nativeVision) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision executor unavailable");
-    if (nativeVision && outputTokenCap) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "The Codex connection does not accept an explicit output token limit");
+    if (getExecutor(provider).constructor !== DefaultExecutor && !codexVision) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Metered vision executor unavailable");
+    if (codexVision && sourceFormat === FORMATS.OPENAI_RESPONSES && outputTokenCap) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "The Codex connection does not accept an explicit output token limit");
     log = null;
     rtkEnabled = headroomEnabled = cavemanEnabled = ponytailEnabled = customPromptEnabled = pxpipeEnabled = false;
   }
@@ -431,10 +432,11 @@ export async function handleChatCore({ body, modelInfo, credentials, vision, log
     log?.debug?.("PROXY", `${provider.toUpperCase()} | ${model} | conn=${connectionName} | no_proxy=${proxyOptions.connectionNoProxy}`);
   }
 
-  if (outputTokenCap) capOutputTokens(translatedBody, outputTokenCap);
+  // Messages clients must send max_tokens. Codex has its own output cap.
+  if (outputTokenCap && !codexVision) capOutputTokens(translatedBody, outputTokenCap);
   const validateOutbound = vision ? (url, outbound) => {
     if (proxyOptions.connectionProxyEnabled || proxyOptions.vercelRelayUrl || proxyOptions.proxyPoolId || proxyOptions.strictProxy || ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"].some(name => process.env[name])) return false;
-    if (nativeVision && url !== PROVIDERS[provider].baseUrl) return false;
+    if (codexVision && url !== PROVIDERS[provider].baseUrl) return false;
     return !providerOverrides && visionImagesMatch(outbound, expectedImages);
   } : null;
 

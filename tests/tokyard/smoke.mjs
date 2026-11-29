@@ -99,7 +99,7 @@ try {
   await call("/api/workspace/profiles/standard", json({ allowedModels: ["openai/gpt-4o"], dailyTokenLimit: 1 }, owner, "PATCH"));
   const imageDenied = await call("/v1/chat/completions", imagePrompt, 403);
   assert.match((await imageDenied.json()).error.message, /text requests only/i);
-  await call("/api/workspace/profiles/standard", json({ usageOnly: true, allowedModels: ["openai/gpt-4o", "codex/gpt-6.2-sol"] }, owner, "PATCH"));
+  await call("/api/workspace/profiles/standard", json({ usageOnly: true, allowedModels: ["openai/gpt-4o", "codex/gpt-6.2-sol", "cx/gpt-6.1-terra"] }, owner, "PATCH"));
   const chatImages = JSON.parse(imagePrompt.body);
   const [png] = chatImages.messages[0].content;
   const jpegUrl = "data:image/jpeg;base64,/9j/";
@@ -110,10 +110,18 @@ try {
       { type: "input_image", image_url: jpegUrl },
     ],
   }] };
-  // Both public rewrites admit multiple images and reach connection selection.
-  for (const [route, body] of [["/v1/chat/completions", chatImages], ["/v1/responses", responsesImages]]) {
+  const messagesImages = { model: "cx/gpt-6.1-terra", max_tokens: 500, messages: [{
+    role: "user",
+    content: [
+      { type: "image", source: { type: "base64", media_type: "image/png", data: png.image_url.url.split(",")[1] } },
+      { type: "image", source: { type: "base64", media_type: "image/jpeg", data: jpegUrl.split(",")[1] } },
+    ],
+  }] };
+  // All three public rewrites admit multiple images and reach connection selection.
+  for (const [route, body] of [["/v1/chat/completions", chatImages], ["/v1/responses", responsesImages], ["/v1/messages", messagesImages]]) {
     const prompt = json(body);
-    prompt.headers.authorization = `Bearer ${key.key}`;
+    if (route === "/v1/messages") prompt.headers["x-api-key"] = key.key;
+    else prompt.headers.authorization = `Bearer ${key.key}`;
     const noConnection = await call(route, prompt, 404);
     assert.match((await noConnection.json()).error.message, /no active credentials/i);
     assert.ok(noConnection.headers.get("x-tokyard-request-id"));
