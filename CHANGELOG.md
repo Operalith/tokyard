@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.8 — 2026-11-29
 
 - Accept inline tool-result images, including MCP screenshots, on Responses and Chat Completions. Preserve tool history, workspace upload limits and usage tracking.
 
