@@ -108,6 +108,11 @@ try {
   const noConnection = await call("/v1/responses", responseImage, 404);
   assert.match((await noConnection.json()).error.message, /no active credentials/i);
   assert.ok(noConnection.headers.get("x-tokyard-request-id"));
+  const largeText = json({ model: "codex/gpt-6.2-sol", input: "x".repeat(2 * 1024 * 1024), store: false });
+  largeText.headers.authorization = `Bearer ${key.key}`;
+  const largeTextResult = await call("/v1/responses", largeText, 404);
+  assert.match((await largeTextResult.json()).error.message, /no active credentials/i);
+  assert.ok(largeTextResult.headers.get("x-tokyard-request-id"), "Large text must reach connection selection");
   assert.equal(dispatched, 0);
   await call("/api/workspace/profiles/standard", json({ usageOnly: false, allowedModels: ["smoke/test-model", "smoke/no-usage"], dailyTokenLimit: 10000 }, owner, "PATCH"));
   const first = await call("/v1/chat/completions", inference(key.key));

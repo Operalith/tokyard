@@ -5,13 +5,15 @@ import { getModelInfo, getComboModels } from "@/sse/services/model.js";
 import { canonicalizeUsage } from "open-sse/utils/usageTracking.js";
 import { isResponsesVisionPath, validateVision } from "./workspaceVision.js";
 
-const MAX_BODY_BYTES = 1024 * 1024;
+const MIB = 1024 * 1024;
+const MAX_TEXT_MIB = 50;
+const MAX_VISION_BODY_MIB = 58;
 const INPUT_OVERHEAD_TOKENS = 2048;
 const UNSUPPORTED_CONTENT = new Set(["image_url", "input_image", "image", "input_audio", "audio", "video", "document", "file", "input_file"]);
 
 async function readBounded(request, usageOnly) {
-  const limit = (usageOnly ? 7 : 1) * MAX_BODY_BYTES;
-  const sizeError = usageOnly ? "Request exceeds 7 MiB" : "Text request exceeds 1 MiB";
+  const limit = (usageOnly ? MAX_VISION_BODY_MIB : MAX_TEXT_MIB) * MIB;
+  const sizeError = usageOnly ? `Request exceeds ${MAX_VISION_BODY_MIB} MiB` : `Text request exceeds ${MAX_TEXT_MIB} MiB`;
   const encoding = request.headers.get("content-encoding");
   if (encoding && encoding.toLowerCase() !== "identity") throw new WorkspaceError("Unsupported content encoding", 415);
   const length = request.headers.get("content-length");
@@ -66,21 +68,18 @@ export async function meterWorkspaceChat(request, dispatch) {
     if (body.previous_response_id || body.conversation || body.background) throw new WorkspaceError("Metered requests require explicit text history and synchronous execution", 403);
     const info = await getModelInfo(body.model);
     if (!info?.provider || info.provider === "systemone" || await getComboModels(body.model)) throw new WorkspaceError("Use a direct text model with metered keys; combo and smart routing are not yet supported", 403);
-    let vision, inputBound;
+    let vision, textBytes = Buffer.byteLength(raw);
     if (unsupported) {
       const validated = validateVision(body, path, info);
       if (hasUnsupportedContent(body, 0, validated.imagePart)) throw new WorkspaceError("Unsupported metered image request", 403);
       // Count non-image wire bytes; usage-only leaves unknown image tokens unestimated.
       const encodedUrl = urlSources.get(validated.urlOwner);
       if (!encodedUrl) throw new WorkspaceError("Image URL source unavailable on this runtime", 403);
-      const restBytes = Buffer.byteLength(raw) - Buffer.byteLength(encodedUrl);
-      if (restBytes > MAX_BODY_BYTES) throw new WorkspaceError("Request text exceeds 1 MiB", 413);
-      inputBound = restBytes + INPUT_OVERHEAD_TOKENS;
+      textBytes -= Buffer.byteLength(encodedUrl);
       vision = { url: validated.url, provider: info.provider, model: info.model };
-    } else {
-      if (Buffer.byteLength(raw) > MAX_BODY_BYTES) throw new WorkspaceError("Text request exceeds 1 MiB", 413);
-      inputBound = Buffer.byteLength(raw) + INPUT_OVERHEAD_TOKENS;
     }
+    if (textBytes > MAX_TEXT_MIB * MIB) throw new WorkspaceError(`Text request exceeds ${MAX_TEXT_MIB} MiB`, 413);
+    const inputBound = textBytes + INPUT_OVERHEAD_TOKENS;
     const denied = await enforceKeyAccess(await getKeyAccessContext(request), body.model);
     if (denied) return denied;
     for (const field of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) {

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Raise the workspace text request limit from 1 MiB to 50 MiB across profile modes and allow total JSON bodies up to 58 MiB for Usage only image prompts. The decoded image limit remains 4 MiB.
+
 ## 0.1.0-alpha.6 — 2026-11-28
 
 - Sync gateway, model catalogs, provider integrations, and dependency updates with 9Router v0.5.123 (upstream commit `5ae63d2`).

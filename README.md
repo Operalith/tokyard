@@ -85,7 +85,7 @@ Members can open **My workspace → Change password**, enter their current passw
 
 ### Send an image with a member key
 
-Only members assigned a **Usage only** profile can send image prompts. Use an allowed, registered model with vision support on a direct connection. Send **one inline PNG or JPEG per request**, including history. The decoded image must be at most 4 MiB, the remaining prompt at most 1 MiB, and the whole JSON body at most 7 MiB. Text-only requests keep their 1 MiB limit. Remote URLs, file IDs, provider overrides, outbound proxies and relays are blocked. Image requests bypass diagnostic body logging while the workspace ledger records usage.
+Only members assigned a **Usage only** profile can send image prompts. Use an allowed, registered model with vision support on a direct connection. Send **one inline PNG or JPEG per request**, including history. The decoded image must be at most 4 MiB, the non-image portion at most 50 MiB, and the whole JSON body at most 58 MiB. Text-only requests can be up to 50 MiB. Remote URLs, file IDs, provider overrides, outbound proxies and relays are blocked. Image requests bypass diagnostic body logging while the workspace ledger records usage.
 
 - **Chat Completions** (`/v1/chat/completions`): use a provider with the standard executor. Omit `detail` or set it to `low`. Image prompts on this endpoint do not accept tools.
 - **Codex** (`/v1/responses`): keep `wire_api = "responses"`, `supports_websockets = false` and `web_search = "disabled"`. Attach a local image to the prompt. This route accepts inline `input_image` parts, supports direct Codex connections and compatible vision models on the standard executor, and passes through the client's image detail when specified. It accepts client-side tool declarations and explicit conversation history. A native Codex connection uses its provider's output limit.
@@ -101,7 +101,7 @@ console.log(JSON.stringify({model:"openai/gpt-4o",max_tokens:100,messages:[{role
   -H "Authorization: Bearer $TOKYARD_API_KEY" -H 'Content-Type: application/json' --data-binary @-
 ```
 
-**Usage only:** image requests do not need a pre-dispatch image-token estimate. Provider-reported usage settles to the member's ledger; missing usage stays held for review. **Fixed and Shared:** text only, with the existing 1 MiB request limit and token budgets. `413` means the upload exceeded a size limit; `429` for insufficient allowance means the reservation did not fit.
+**Usage only:** image requests do not need a pre-dispatch image-token estimate. Provider-reported usage settles to the member's ledger; missing usage stays held for review. **Fixed and Shared:** text only, with the 50 MiB request limit and token budgets. `413` means the upload exceeded a size limit; `429` for insufficient allowance means the reservation did not fit.
 
 ## How allowances work
 

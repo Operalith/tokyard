@@ -78,6 +78,32 @@ test.each(["/v1/chat/completions", "/v1/messages", "/v1/responses"])("usage-only
   expect(await w.getUserBudget(user.id)).toMatchObject({ consumed: 65556, reserved: 0 });
 });
 
+test.each(["fixed", "shared", "usage only"])("%s accepts large Responses text and rejects text above 50 MiB", async mode => {
+  await w.saveProfile({
+    usageOnly: mode === "usage only",
+    quotaMode: mode === "shared" ? "shared" : "fixed",
+    tokenLimit: 20_000_000,
+    sharedTokenLimit: 20_000_000,
+  }, "standard");
+  const submit = size => meter(new Request("http://localhost/v1/responses", {
+    method: "POST",
+    headers: { authorization: `Bearer ${key.key}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: "openai/test", input: "x".repeat(size), max_output_tokens: 1 }),
+  }), dispatch);
+  const dispatch = vi.fn(async req => {
+    expect((await req.json()).input.length).toBe(2 * 1024 * 1024);
+    req.tokyardMeter.onDispatch();
+    req.tokyardMeter.onUsage({ input_tokens: 240000, output_tokens: 1 });
+    return Response.json({});
+  });
+  expect((await submit(2 * 1024 * 1024)).status).toBe(200);
+  const tooLarge = await submit(50 * 1024 * 1024);
+  expect(tooLarge.status).toBe(413);
+  expect((await tooLarge.json()).error.message).toBe("Text request exceeds 50 MiB");
+  expect(dispatch).toHaveBeenCalledOnce();
+  expect(await w.getUserBudget(user.id)).toMatchObject({ consumed: 240001, reserved: 0 });
+});
+
 test.each(["fixed", "shared"])("%s profiles enforce configured output caps above 32K", async quotaMode => {
   await w.saveProfile({ maxOutputTokens: 131072, quotaMode, sharedTokenLimit: 1000000 }, "standard");
   const response = await meter(request(key.key, { max_completion_tokens: 200000 }), async req => {
@@ -413,10 +439,16 @@ test("wire, decoded image and remaining text limits survive escaped URLs", async
   image.image_url.url = `data:image/png;base64,${bytes.toString("base64")}`;
   expect((await meter(rawRequest(escaped()), dispatch)).status).toBe(413);
   image.image_url.url = imageUrl;
-  text.text = "x".repeat(1024 * 1024);
-  expect((await meter(rawRequest(escaped()), dispatch)).status).toBe(413);
-  expect((await meter(rawRequest(" ".repeat(7 * 1024 * 1024) + escaped()), dispatch)).status).toBe(413);
-  expect(dispatch).toHaveBeenCalledOnce();
+  text.text = "x".repeat(2 * 1024 * 1024);
+  expect((await meter(rawRequest(escaped()), dispatch)).status).toBe(200);
+  text.text = "x".repeat(50 * 1024 * 1024);
+  const textTooLarge = await meter(rawRequest(escaped()), dispatch);
+  expect(textTooLarge.status).toBe(413);
+  expect((await textTooLarge.json()).error.message).toBe("Text request exceeds 50 MiB");
+  const bodyTooLarge = await meter(rawRequest(" ".repeat(58 * 1024 * 1024) + escaped()), dispatch);
+  expect(bodyTooLarge.status).toBe(413);
+  expect((await bodyTooLarge.json()).error.message).toBe("Request exceeds 58 MiB");
+  expect(dispatch).toHaveBeenCalledTimes(2);
 });
 
 test("JSON-escaped image URLs reserve exactly the same as canonical URLs", async () => {
