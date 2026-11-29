@@ -7,8 +7,8 @@ const providerFetch = vi.hoisted(() => vi.fn());
 vi.mock("open-sse/utils/proxyFetch.js", async importOriginal => ({ ...(await importOriginal()), proxyAwareFetch: providerFetch }));
 
 vi.mock("@/sse/services/model.js", () => ({ getModelInfo: async model => ({ provider: model === "smart" ? "systemone" : model.split("/")[0], model: model.split("/").slice(1).join("/") || model }), getComboModels: async model => model === "combo" ? ["openai/test"] : null }));
-vi.mock("@/sse/services/keyAccess.js", async () => ({
-  extractClientApiKey: request => request.headers.get("authorization")?.slice(7),
+vi.mock("@/sse/services/keyAccess.js", async importOriginal => ({
+  extractClientApiKey: (await importOriginal()).extractClientApiKey,
   getKeyAccessContext: async () => null, enforceKeyAccess: async () => null,
 }));
 let dir, w, db, key, user, meter;
@@ -366,6 +366,102 @@ test.each([true, false])("the Responses route sends all Codex images in one disp
     vi.unstubAllEnvs();
     providerFetch.mockReset();
   }
+});
+
+const claudeImage = (media_type, data) => ({ type: "image", source: { type: "base64", media_type, data } });
+const messagesVisionBody = model => ({
+  model,
+  max_tokens: 500,
+  system: [{ type: "text", text: "Describe the images." }],
+  tools: [{ type: "custom", name: "read", input_schema: { type: "object" } }],
+  messages: [
+    { role: "user", content: [claudeImage("image/png", "iVBORw0KGgo=")] },
+    { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: [claudeImage("image/jpeg", "/9j/")] }] },
+  ],
+});
+
+test.each([
+  ["anthropic", "claude-sonnet-4-20250514", "https://api.anthropic.com/v1/messages", false],
+  ["anthropic", "claude-sonnet-4-20250514", "https://api.anthropic.com/v1/messages", true],
+  ["codex", "gpt-6.1-terra", "https://chatgpt.com/backend-api/codex/responses", false],
+  ["codex", "gpt-6.1-terra", "https://chatgpt.com/backend-api/codex/responses", true],
+])("Messages dispatches multiple images via %s/%s (%s, stream=%s)", async (provider, model, url, stream) => {
+  const isCodex = provider === "codex";
+  const requestedModel = `${provider}/${model}`;
+  await w.saveProfile({ usageOnly: true, allowedModels: [requestedModel] }, "standard");
+  const { createProviderConnection } = await import("@/lib/localDb");
+  await createProviderConnection({ provider, authType: isCodex ? "oauth" : "apikey", apiKey: "fixture", accessToken: "fixture", isActive: true });
+  const { POST } = await import("@/app/api/v1/messages/route.js");
+  const raw = JSON.stringify({ ...messagesVisionBody(requestedModel), stream }).replaceAll("/", "\\/");
+  const req = new Request("http://localhost/v1/messages", {
+    method: "POST", headers: { "x-api-key": key.key, "user-agent": "claude-cli/2.1.332", "content-type": "application/json" }, body: raw,
+  });
+  const usage = { input_tokens: 120, output_tokens: 9 };
+  const anthropic = { id: "msg_fixture", type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage };
+  const upstream = { type: "response.completed", response: { id: "resp_fixture", status: "completed", output: [], usage: { ...usage, total_tokens: 129 } } };
+  for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) vi.stubEnv(name, "");
+  providerFetch.mockImplementationOnce(async () => {
+    const imageBytes = Buffer.byteLength(JSON.stringify("iVBORw0KGgo=")) + Buffer.byteLength(JSON.stringify("/9j/").replaceAll("/", "\\/"));
+    expect((await w.getUserBudget(user.id)).reserved).toBe(Buffer.byteLength(raw) - imageBytes + 2048 + 500);
+    if (!isCodex && !stream) return Response.json(anthropic);
+    const events = isCodex ? [upstream] : [
+      { type: "message_start", message: { ...anthropic, content: [], stop_reason: null, usage: { input_tokens: 120, output_tokens: 0 } } },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 9 } },
+      { type: "message_stop" },
+    ];
+    return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+  });
+  try {
+    const response = await POST(req);
+    expect(response.status, response.ok ? undefined : await response.clone().text()).toBe(200);
+    if (stream) {
+      expect(response.headers.get("content-type")).toContain("text/event-stream");
+      expect(await response.text()).toContain('"type":"message_stop"');
+    } else {
+      expect((await response.json()).type).toBe("message");
+    }
+    expect(providerFetch).toHaveBeenCalledOnce();
+    const [endpoint, options] = providerFetch.mock.calls[0];
+    expect(endpoint).toBe(url);
+    expect(options.singleAttempt).toBe(true);
+    const sent = JSON.parse(options.body);
+    if (isCodex) {
+      expect(sent.input.flatMap(item => Array.isArray(item.content) ? item.content : []).filter(part => part.type === "input_image").map(part => part.image_url)).toEqual([imageUrl, jpegUrl]);
+      expect(sent.max_output_tokens).toBeUndefined();
+    } else {
+      expect(sent.messages[0].content).toContainEqual(claudeImage("image/png", "iVBORw0KGgo="));
+      expect(sent.messages[2].content[0].content).toContainEqual(claudeImage("image/jpeg", "/9j/"));
+      expect(sent.max_tokens).toBe(500);
+    }
+    expect(await w.getUserBudget(user.id)).toMatchObject({ inputTokens: 120, outputTokens: 9, consumed: 129, reserved: 0 });
+  } finally {
+    vi.unstubAllEnvs();
+    providerFetch.mockReset();
+  }
+});
+
+test("Messages vision rejects remote and file images, hosted tools, and quota profiles", async () => {
+  await w.saveProfile({ usageOnly: true }, "standard");
+  const model = "anthropic/claude-sonnet-4-20250514";
+  const dispatch = vi.fn();
+  const submit = body => meter(request(key.key, body, "/v1/messages"), dispatch);
+  for (const alter of [
+    body => { body.messages[0].content[0].source = { type: "url", url: "https://example.com/image.png" }; },
+    body => { body.messages[0].content[0].source = { type: "file", file_id: "file_test" }; },
+    body => { body.tools.push({ type: "web_search_20250305", name: "web_search" }); },
+  ]) {
+    const body = messagesVisionBody(model);
+    alter(body);
+    expect((await submit(body)).status).toBe(403);
+  }
+  await w.saveProfile({ usageOnly: false }, "standard");
+  expect((await submit(messagesVisionBody(model))).status).toBe(403);
+  expect(dispatch).not.toHaveBeenCalled();
+  expect((await w.getUserBudget(user.id)).reserved).toBe(0);
 });
 
 test("Responses image admission blocks URLs, extra attachments, stored state and hosted tools", async () => {

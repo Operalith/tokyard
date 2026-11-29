@@ -3,7 +3,7 @@ import { getWorkspaceUser, getUserBudget, reserveWorkspaceTokens, settleWorkspac
 import { extractClientApiKey, getKeyAccessContext, enforceKeyAccess } from "@/sse/services/keyAccess.js";
 import { getModelInfo, getComboModels } from "@/sse/services/model.js";
 import { canonicalizeUsage } from "open-sse/utils/usageTracking.js";
-import { isResponsesVisionPath, validateVision } from "./workspaceVision.js";
+import { isClaudeVisionPath, isResponsesVisionPath, validateVision } from "./workspaceVision.js";
 
 const MIB = 1024 * 1024;
 const MAX_TEXT_MIB = 50;
@@ -52,18 +52,19 @@ export async function meterWorkspaceChat(request, dispatch) {
     const user = await getWorkspaceUser(key.userId);
     const raw = await readBounded(request, user.usageOnly);
     let body;
-    const urlSources = new WeakMap();
+    const imageSources = new WeakMap();
     try { body = JSON.parse(raw, !user.usageOnly ? undefined : function (key, value, context) {
-      if ((key === "url" || key === "image_url") && typeof value === "string" && context?.source) urlSources.set(this, context.source);
+      if ((key === "url" || key === "image_url" || (key === "data" && this.type === "base64")) &&
+          typeof value === "string" && context?.source) imageSources.set(this, context.source);
       return value;
     }); } catch { throw new WorkspaceError("Invalid JSON"); }
     if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.model !== "string" || !body.model || body.model.length > 256) throw new WorkspaceError("A valid model is required");
     const unsupported = hasUnsupportedContent(body) || body.audio || body.video || body.image || (body.modalities && (!Array.isArray(body.modalities) || body.modalities.some(m => m !== "text")));
     if (unsupported && !user.usageOnly) throw new WorkspaceError("Fixed and Shared profiles support text requests only", 403);
     const path = new URL(request.url).pathname;
-    const responsesVision = unsupported && isResponsesVisionPath(path);
+    const hasVisionToolValidation = unsupported && (isResponsesVisionPath(path) || isClaudeVisionPath(path));
     if (body.n !== undefined && body.n !== 1) throw new WorkspaceError("Metered requests require n = 1");
-    if (!responsesVision && body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.some(t => !t || typeof t !== "object" || (t.type && t.type !== "function") || (!t.type && typeof t.name !== "string")))) throw new WorkspaceError("Only function tools are supported for metered keys", 403);
+    if (!hasVisionToolValidation && body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.some(t => !t || typeof t !== "object" || (t.type && t.type !== "function") || (!t.type && typeof t.name !== "string")))) throw new WorkspaceError("Only function tools are supported for metered keys", 403);
     if (body.stream !== undefined && typeof body.stream !== "boolean") throw new WorkspaceError("stream must be a boolean");
     if (body.previous_response_id || body.conversation || body.background) throw new WorkspaceError("Metered requests require explicit text history and synchronous execution", 403);
     const info = await getModelInfo(body.model);
@@ -73,10 +74,10 @@ export async function meterWorkspaceChat(request, dispatch) {
       const images = validateVision(body, path, info);
       if (hasUnsupportedContent(body, 0, new Set(images.map(image => image.imagePart)))) throw new WorkspaceError("Unsupported metered image request", 403);
       // Count non-image wire bytes; usage-only leaves unknown image tokens unestimated.
-      for (const { urlOwner } of images) {
-        const encodedUrl = urlSources.get(urlOwner);
-        if (!encodedUrl) throw new WorkspaceError("Image URL source unavailable on this runtime", 403);
-        textBytes -= Buffer.byteLength(encodedUrl);
+      for (const { sourceOwner } of images) {
+        const encodedImage = imageSources.get(sourceOwner);
+        if (!encodedImage) throw new WorkspaceError("Image source unavailable on this runtime", 403);
+        textBytes -= Buffer.byteLength(encodedImage);
       }
       vision = { urls: images.map(image => image.url), provider: info.provider, model: info.model };
     }
