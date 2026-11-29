@@ -99,15 +99,30 @@ try {
   await call("/api/workspace/profiles/standard", json({ allowedModels: ["openai/gpt-4o"], dailyTokenLimit: 1 }, owner, "PATCH"));
   const imageDenied = await call("/v1/chat/completions", imagePrompt, 403);
   assert.match((await imageDenied.json()).error.message, /text requests only/i);
-  await call("/api/workspace/profiles/standard", json({ usageOnly: true, allowedModels: ["codex/gpt-6.2-sol"] }, owner, "PATCH"));
-  const responseImage = json({ model: "codex/gpt-6.2-sol", stream: true, store: false, input: [{
-    type: "message", role: "user", content: [{ type: "input_image", image_url: JSON.parse(imagePrompt.body).messages[0].content[0].image_url.url }],
-  }] });
-  responseImage.headers.authorization = `Bearer ${key.key}`;
-  // The request reaches connection selection through the public Responses rewrite.
-  const noConnection = await call("/v1/responses", responseImage, 404);
-  assert.match((await noConnection.json()).error.message, /no active credentials/i);
-  assert.ok(noConnection.headers.get("x-tokyard-request-id"));
+  await call("/api/workspace/profiles/standard", json({ usageOnly: true, allowedModels: ["openai/gpt-4o", "codex/gpt-6.2-sol"] }, owner, "PATCH"));
+  const chatImages = JSON.parse(imagePrompt.body);
+  const [png] = chatImages.messages[0].content;
+  const jpegUrl = "data:image/jpeg;base64,/9j/";
+  chatImages.messages[0].content.push({ type: "image_url", image_url: { url: jpegUrl } });
+  const responsesImages = { model: "codex/gpt-6.2-sol", stream: true, store: false, input: [{
+    type: "message", role: "user", content: [
+      { type: "input_image", image_url: png.image_url.url },
+      { type: "input_image", image_url: jpegUrl },
+    ],
+  }] };
+  // Both public rewrites admit multiple images and reach connection selection.
+  for (const [route, body] of [["/v1/chat/completions", chatImages], ["/v1/responses", responsesImages]]) {
+    const prompt = json(body);
+    prompt.headers.authorization = `Bearer ${key.key}`;
+    const noConnection = await call(route, prompt, 404);
+    assert.match((await noConnection.json()).error.message, /no active credentials/i);
+    assert.ok(noConnection.headers.get("x-tokyard-request-id"));
+  }
+  const largeText = json({ model: "codex/gpt-6.2-sol", input: "x".repeat(2 * 1024 * 1024), store: false });
+  largeText.headers.authorization = `Bearer ${key.key}`;
+  const largeTextResult = await call("/v1/responses", largeText, 404);
+  assert.match((await largeTextResult.json()).error.message, /no active credentials/i);
+  assert.ok(largeTextResult.headers.get("x-tokyard-request-id"), "Large text must reach connection selection");
   assert.equal(dispatched, 0);
   await call("/api/workspace/profiles/standard", json({ usageOnly: false, allowedModels: ["smoke/test-model", "smoke/no-usage"], dailyTokenLimit: 10000 }, owner, "PATCH"));
   const first = await call("/v1/chat/completions", inference(key.key));

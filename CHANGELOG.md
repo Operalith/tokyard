@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0-alpha.7 — 2026-11-29
+
+- Raise the workspace text request limit from 1 MiB to 50 MiB across profile modes.
+- Allow multiple inline PNG and JPEG images in Usage only Chat Completions and Responses requests, including Codex history. Cap decoded images at 50 MiB combined and the full JSON body at 100 MiB.
+
 ## 0.1.0-alpha.6 — 2026-11-28
 
 - Sync gateway, model catalogs, provider integrations, and dependency updates with 9Router v0.5.123 (upstream commit `5ae63d2`).

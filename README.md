@@ -6,7 +6,7 @@ TokYard is a self-hosted AI gateway for small teams. Connect provider accounts o
 
 An independent MIT-licensed fork of [9router](https://github.com/decolua/9router), maintained by [Operalith](https://github.com/Operalith).
 
-> **0.1.0-alpha.6:** working user management and token accounting, with a new Workspace interface. Use one server process and a persistent local SQLite database. This is not a production billing platform or a claim of support for every inherited provider.
+> **0.1.0-alpha.7:** working user management and token accounting, with a new Workspace interface. Use one server process and a persistent local SQLite database. This is not a production billing platform or a claim of support for every inherited provider.
 
 ![TokYard Workspace with local test data](docs/tokyard/workspace.png)
 
@@ -83,12 +83,12 @@ Under **API keys**, use **Show / copy** to reopen an active key after closing th
 
 Members can open **My workspace → Change password**, enter their current password and confirm a new password of at least 12 characters (at most 72 UTF-8 bytes). A successful change signs that member out on all devices and returns them to the Member sign-in form. API keys, token usage and profile settings are preserved. Failed attempts are rate-limited separately from owner/member sign-in. Forgotten passwords still require an owner reset through **People & quotas → Edit access**.
 
-### Send an image with a member key
+### Send images with a member key
 
-Only members assigned a **Usage only** profile can send image prompts. Use an allowed, registered model with vision support on a direct connection. Send **one inline PNG or JPEG per request**, including history. The decoded image must be at most 4 MiB, the remaining prompt at most 1 MiB, and the whole JSON body at most 7 MiB. Text-only requests keep their 1 MiB limit. Remote URLs, file IDs, provider overrides, outbound proxies and relays are blocked. Image requests bypass diagnostic body logging while the workspace ledger records usage.
+Only members assigned a **Usage only** profile can send image prompts. Use an allowed, registered model with vision support on a direct connection. Send multiple inline PNG or JPEG images, including in conversation history. Decoded images can total up to **50 MiB**, the non-image portion can be up to **50 MiB**, and the entire JSON body can be up to **100 MiB**. Base64 encoding counts toward the JSON limit. Providers may enforce smaller limits. Text-only requests can be up to 50 MiB. Remote URLs, file IDs, provider overrides, outbound proxies and relays are blocked. Image requests bypass diagnostic body logging while the workspace ledger records usage.
 
 - **Chat Completions** (`/v1/chat/completions`): use a provider with the standard executor. Omit `detail` or set it to `low`. Image prompts on this endpoint do not accept tools.
-- **Codex** (`/v1/responses`): keep `wire_api = "responses"`, `supports_websockets = false` and `web_search = "disabled"`. Attach a local image to the prompt. This route accepts inline `input_image` parts, supports direct Codex connections and compatible vision models on the standard executor, and passes through the client's image detail when specified. It accepts client-side tool declarations and explicit conversation history. A native Codex connection uses its provider's output limit.
+- **Codex** (`/v1/responses`): keep `wire_api = "responses"`, `supports_websockets = false` and `web_search = "disabled"`. Attach local images to the prompt. This route accepts inline `input_image` parts, supports direct Codex connections and compatible vision models on the standard executor, and passes through the client's image detail when specified. It accepts client-side tool declarations and explicit conversation history. A native Codex connection uses its provider's output limit.
 
 Example using a local PNG (requires Node.js and curl; running this contacts your configured provider):
 
@@ -101,7 +101,7 @@ console.log(JSON.stringify({model:"openai/gpt-4o",max_tokens:100,messages:[{role
   -H "Authorization: Bearer $TOKYARD_API_KEY" -H 'Content-Type: application/json' --data-binary @-
 ```
 
-**Usage only:** image requests do not need a pre-dispatch image-token estimate. Provider-reported usage settles to the member's ledger; missing usage stays held for review. **Fixed and Shared:** text only, with the existing 1 MiB request limit and token budgets. `413` means the upload exceeded a size limit; `429` for insufficient allowance means the reservation did not fit.
+**Usage only:** image requests do not need a pre-dispatch image-token estimate. Provider-reported usage settles to the member's ledger; missing usage stays held for review. **Fixed and Shared:** text only, with the 50 MiB request limit and token budgets. `413` means the upload exceeded a size limit; `429` for insufficient allowance means the reservation did not fit.
 
 ## How allowances work
 
